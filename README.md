@@ -172,6 +172,15 @@ reader to this program's writer.
 
 ## Untested until the Kraken arrives
 
+**First light, 2026-10-06** (`bench\first_light.bat`): five channels,
+serials 1000–1004; coherence 0.98, residual 0.83–0.89° after calibration,
+full rate on all five with nothing dropped; the noise source works on GPIO 0
+as assumed below. Retunes kept the integer delays 19 times in 20 (the one
+that moved was the first retune after start). `run` exits cleanly; `probe`
+faults in teardown after `exit code=0` — the `event=teardown` lines on
+stderr say where. T1b (`bench\t1b.bat`) is next. The list below is what
+was open before that day.
+
 The synthetic device proves the program's logic. These are the things only
 the hardware can prove, and T1/T2 in the plan answer them:
 

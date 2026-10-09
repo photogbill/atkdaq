@@ -34,6 +34,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "../log.h"
 #include "../plat.h"
 #include "atkdaq_core.h"
 #include "device.h"
@@ -163,12 +164,17 @@ static void close_all(atkdaq_dev *d)
 	int i;
 	if (d->dev[0]) {
 		/* leave the box as found: noise source and bias tees off */
+		log_event("teardown", "step=gpio_off");
 		rtlsdr_set_bias_tee_gpio(d->dev[0], d->cfg.noise_gpio, 0);
 		for (i = 0; i < d->n_ch; i++)
 			rtlsdr_set_bias_tee_gpio(d->dev[0], i + 1, 0);
+		log_event("teardown", "step=gpio_done");
 	}
 	for (i = 0; i < d->n_ch; i++)
 		if (d->dev[i]) {
+			/* see daq_destroy: the marker BEFORE each close, so a crash
+			 * inside rtlsdr_close names its channel */
+			log_event("teardown", "step=rtlsdr_close ch=%d", i);
 			rtlsdr_close(d->dev[i]);
 			d->dev[i] = NULL;
 		}

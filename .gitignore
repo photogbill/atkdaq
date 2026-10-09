@@ -5,3 +5,4 @@ __pycache__/
 .pytest_cache/
 *.atkq
 !tests/fixtures/*.atkq
+bench/*.log

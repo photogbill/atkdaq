@@ -155,6 +155,14 @@ static int parse_args(int argc, char **argv, atkdaq_config *cfg, cli *c)
 	return 0;
 }
 
+/* The last teardown marker (see daq_destroy): printed by the C runtime
+ * after main has returned, before DLLs unload. A crash after this line is
+ * in a DLL's unload (libusb), not in atkdaq. */
+static void teardown_atexit(void)
+{
+	log_event("teardown", "step=atexit");
+}
+
 int main(int argc, char **argv)
 {
 	atkdaq_config cfg;
@@ -164,6 +172,7 @@ int main(int argc, char **argv)
 	daq *d;
 
 	log_init();
+	atexit(teardown_atexit);
 	plat_ignore_sigpipe();
 	for (i = 1; i < argc; i++)
 		if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h") || !strcmp(argv[i], "/?")) {

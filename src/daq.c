@@ -1356,9 +1356,17 @@ void daq_destroy(daq *d)
 	int i;
 	if (!d)
 		return;
+	/* TEARDOWN MARKERS (2026-10-06). On the first real KrakenSDR every run
+	 * ended in an access violation (exit 0xC0000005) AFTER `event=exit
+	 * code=0` had been logged, i.e. somewhere in this function, in the
+	 * device close, or in the C runtime / DLL unload after main returned.
+	 * One `event=teardown step=...` line per stage names the last stage
+	 * that completed; the crash is in the one after it. Consumers ignore
+	 * unknown events, so these cost nothing to leave in. */
 	if (d->device_started) {
 		d->ops->stop(d->dev);
 		d->device_started = 0;
+		log_event("teardown", "step=device_stopped");
 	}
 	if (d->writer_started) {
 		plat_mutex_lock(&d->q_lock);
@@ -1367,6 +1375,7 @@ void daq_destroy(daq *d)
 		plat_mutex_unlock(&d->q_lock);
 		plat_thread_join(d->writer_th);
 		d->writer_started = 0;
+		log_event("teardown", "step=writer_joined");
 	}
 	if (d->device_open || d->have_start) {
 		status_line(d);
@@ -1375,8 +1384,10 @@ void daq_destroy(daq *d)
 		          (unsigned long long)d->overruns, d->exit_code);
 	}
 	if (d->device_open) {
+		log_event("teardown", "step=closing");
 		d->ops->close(d->dev);
 		d->device_open = 0;
+		log_event("teardown", "step=device_closed");
 	}
 	if (d->out)
 		plat_out_close(d->out);
@@ -1387,6 +1398,7 @@ void daq_destroy(daq *d)
 	}
 	for (i = 0; i < d->pool_n; i++)
 		free(d->pool[i]);
+	log_event("teardown", "step=freed");
 	/* the stdin thread may be blocked in a read; it is not joined, and the
 	 * process exit ends it */
 	free(d);
