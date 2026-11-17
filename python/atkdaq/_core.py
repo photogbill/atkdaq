@@ -12,7 +12,7 @@ from pathlib import Path
 
 import numpy as np
 
-ABI = 1
+ABI = 2   # 2026-11-16: atkdaq_ch grew to 40 bytes (per-channel gain)
 MAX_CH = 16
 
 _lib = None

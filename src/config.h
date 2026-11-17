@@ -39,6 +39,8 @@ typedef struct atkdaq_config {
 	uint64_t fc_hz;
 	uint32_t fs_hz;
 	int      gain_tenths;
+	int      gains_tenths[ATKDAQ_MAX_CHANNELS]; /* per-channel overrides (2026-11-16) */
+	int      n_gains;                           /* how many of gains_tenths are set */
 	int      noise_gpio;                        /* Kraken: GPIO on channel 0's chip */
 	int      bias_tee;                          /* 0 off (the only coherent-safe default) */
 	int      transfer_bytes;                    /* per USB transfer, multiple of 512 */
@@ -98,5 +100,9 @@ int  atkdaq_config_load(atkdaq_config *c, const char *path, char *err, int errle
 /* Cross-field checks (channel counts, ranges); -1 with a sentence. */
 int  atkdaq_config_validate(const atkdaq_config *c, char *err, int errlen);
 void atkdaq_config_help(void);
+
+/* Channel ch's configured gain: its gains_tenths_db entry when one was given,
+ * else gain_tenths_db. */
+int  atkdaq_config_gain(const atkdaq_config *c, int ch);
 
 #endif /* ATKDAQ_CONFIG_H */

@@ -16,7 +16,7 @@
 #endif
 
 enum kt { K_INT, K_U64, K_U32, K_DBL, K_STR, K_BOOL, K_MODE, K_DEVICE,
-          K_SERIALS, K_LONGLIST, K_DBLLIST, K_EMITTER, K_DROP };
+          K_SERIALS, K_LONGLIST, K_DBLLIST, K_EMITTER, K_DROP, K_GAINS };
 
 typedef struct key {
 	const char *name;
@@ -38,6 +38,10 @@ static const key KEYS[] = {
 	{"fs_hz", K_U32, F(fs_hz), 0, "sample rate per channel, Hz"},
 	{"gain_tenths_db", K_INT, F(gain_tenths), 0,
 	 "manual tuner gain, tenths of dB, identical on every channel (R820T steps: 0 9 14 27 37 77 87 125 144 157 166 197 207 229 254 280 297 328 338 364 372 386 402 421 434 439 445 480 496)"},
+	{"gains_tenths_db", K_GAINS, F(gains_tenths), ATKDAQ_MAX_CHANNELS,
+	 "per-channel manual gain, tenths of dB, in channel order (e.g. 197,328,328,328,328 for a "
+	 "passive radar reference at 19.7 dB and surveillance at 32.8 dB); channels not listed use "
+	 "gain_tenths_db. Each R820T snaps to its nearest step"},
 	{"noise_gpio", K_INT, F(noise_gpio), 0,
 	 "GPIO of channel 0's RTL2832U that switches the noise source (Kraken: 0)"},
 	{"bias_tee", K_BOOL, F(bias_tee), 0, "per-channel bias tees on the Kraken (GPIO 1..5 of channel 0's chip)"},
@@ -319,6 +323,19 @@ int atkdaq_config_set(atkdaq_config *c, const char *key_in, const char *value_in
 			for (j = 0; j < (int)e->size; j++)
 				((double *)base)[j] = j < n ? list[j] : 0.0;
 			return 0;
+		case K_GAINS:
+			n = parse_dlist(v, list, (int)e->size);
+			if (n < 0)
+				goto bad;
+			for (j = 0; j < n; j++)            /* all or nothing */
+				if (list[j] < 0 || list[j] > 600)
+					goto bad;
+			for (j = 0; j < n; j++)
+				((int *)base)[j] = (int)(list[j] + 0.5);
+			for (; j < (int)e->size; j++)
+				((int *)base)[j] = 0;
+			c->n_gains = n;
+			return 0;
 		case K_EMITTER: {
 			synth_emitter *em = NULL;
 			int nch = c->n_channels;
@@ -411,11 +428,21 @@ int atkdaq_config_load(atkdaq_config *c, const char *path, char *err, int errlen
 	return 0;
 }
 
+int atkdaq_config_gain(const atkdaq_config *c, int ch)
+{
+	return (ch >= 0 && ch < c->n_gains) ? c->gains_tenths[ch] : c->gain_tenths;
+}
+
 int atkdaq_config_validate(const atkdaq_config *c, char *err, int errlen)
 {
 	int i;
 	if (c->n_channels < 1 || c->n_channels > ATKDAQ_MAX_CHANNELS) {
 		snprintf(err, errlen, "channels must be 1..%d", ATKDAQ_MAX_CHANNELS);
+		return -1;
+	}
+	if (c->n_gains > c->n_channels) {
+		snprintf(err, errlen, "gains_tenths_db lists %d gains for %d channels", c->n_gains,
+		         c->n_channels);
 		return -1;
 	}
 	if (c->fs_hz < 225001 || c->fs_hz > 3200000) {

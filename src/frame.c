@@ -16,11 +16,12 @@
 #define STATIC_ASSERT(cond, name) typedef char static_assert_##name[(cond) ? 1 : -1]
 
 STATIC_ASSERT(sizeof(atkdaq_hdr) == ATKDAQ_FIXED_BYTES, fixed_part_is_96_bytes);
-STATIC_ASSERT(sizeof(atkdaq_ch) == ATKDAQ_CH_STRIDE, channel_record_is_32_bytes);
+STATIC_ASSERT(sizeof(atkdaq_ch) == ATKDAQ_CH_STRIDE, channel_record_is_40_bytes);
 STATIC_ASSERT(offsetof(atkdaq_hdr, t_utc_ns) == 24, t_utc_at_24);
 STATIC_ASSERT(offsetof(atkdaq_hdr, stream_sample0) == 72, stream_sample0_at_72);
 STATIC_ASSERT(offsetof(atkdaq_hdr, hdr_crc32) == 88, crc_at_88);
 STATIC_ASSERT(offsetof(atkdaq_ch, sample_count) == 24, sample_count_at_24);
+STATIC_ASSERT(offsetof(atkdaq_ch, gain_tenths_db) == 32, ch_gain_at_32);
 
 int atkdaq_core_abi(void) { return ATKDAQ_CORE_ABI; }
 const char *atkdaq_version(void) { return ATKDAQ_VERSION_STRING; }
@@ -123,6 +124,8 @@ size_t atkdaq_hdr_pack(uint8_t *out, size_t cap, const atkdaq_hdr *h, const atkd
 		put32(c + 16, ch[i].drops);
 		put32(c + 20, ch[i].clip);
 		put64(c + 24, ch[i].sample_count);
+		put16(c + 32, (uint16_t)ch[i].gain_tenths_db);
+		/* 34..39 reserved, zero (memset above) */
 	}
 	crc = atkdaq_crc32(0, out, total);
 	put32(out + 88, crc);
@@ -148,7 +151,7 @@ int atkdaq_hdr_unpack(const uint8_t *in, size_t n, atkdaq_hdr *h, atkdaq_ch *ch,
 	ch_stride = get16(in + 10);
 	nch = in[12];
 	if (nch < 1 || nch > ATKDAQ_MAX_CHANNELS || ch_off < ATKDAQ_FIXED_BYTES ||
-	    ch_stride < ATKDAQ_CH_STRIDE || hdr_bytes < (uint32_t)ch_off + (uint32_t)nch * ch_stride)
+	    ch_stride < ATKDAQ_CH_STRIDE_V1 || hdr_bytes < (uint32_t)ch_off + (uint32_t)nch * ch_stride)
 		return -5;
 	if (n < hdr_bytes)
 		return -1;
@@ -201,6 +204,11 @@ int atkdaq_hdr_unpack(const uint8_t *in, size_t n, atkdaq_hdr *h, atkdaq_ch *ch,
 		ch[i].drops = get32(c + 16);
 		ch[i].clip = get32(c + 20);
 		ch[i].sample_count = get64(c + 24);
+		/* a 32-byte record (written before 2026-11-16) has no per-channel
+		 * gain: every channel was at the fixed part's gain */
+		ch[i].gain_tenths_db = ch_stride >= 34 ? (int16_t)get16(c + 32) : h->gain_tenths_db;
+		ch[i].reserved16 = 0;
+		ch[i].reserved32 = 0;
 	}
 	return (int)hdr_bytes;
 }

@@ -20,18 +20,36 @@ rem  build.bat /cmake uses CMake instead (%ATKDAQ_CMAKE%, PATH, or ATK's env).
 rem  ==========================================================================
 cd /d "%~dp0"
 if not exist bin mkdir bin
+if not exist build mkdir build
+set "ENVLOG=build\build_env.log"
+> "%ENVLOG%" echo atkdaq build environment, %DATE% %TIME%
 
-where cl >nul 2>nul
+rem  FINDING A WORKING COMPILER (2026-11-16). "where cl" is not enough: a
+rem  cl.exe on PATH without INCLUDE and LIB (which vcvars64.bat sets) cannot
+rem  find even stdio.h. The old check saw cl on PATH, skipped vcvars64, and
+rem  every file failed with C1083 "Cannot open include file". So: compile
+rem  and link a three-line probe; if that fails, run vcvars64 and probe
+rem  again. Everything - which cl, INCLUDE, LIB, vcvars64's own output, the
+rem  probe's errors - goes to build\build_env.log.
+call :probe_cl as-found
 if not errorlevel 1 goto :have_cl
 rem  NOT inside a parenthesised block: the ")" in %ProgramFiles(x86)% closes
 rem  the block early (ATK's install.bat learned this the hard way).
 set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
-if not exist "%VSWHERE%" goto :have_cl
+if not exist "%VSWHERE%" goto :after_vcvars
 for /f "usebackq tokens=*" %%p in (`"%VSWHERE%" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath 2^>nul`) do set "VSPATH=%%p"
-if defined VSPATH call "%VSPATH%\VC\Auxiliary\Build\vcvars64.bat" >nul
-:have_cl
-where cl >nul 2>nul
+>> "%ENVLOG%" echo vswhere: VSPATH=%VSPATH%
+if not defined VSPATH goto :after_vcvars
+echo atkdaq: setting up the compiler - vcvars64.bat
+>> "%ENVLOG%" echo --- vcvars64.bat output ---
+call "%VSPATH%\VC\Auxiliary\Build\vcvars64.bat" >> "%ENVLOG%" 2>&1
+:after_vcvars
+rem  vcvars64 can change the current folder; come back.
+cd /d "%~dp0"
+call :probe_cl after-vcvars64
 if errorlevel 1 goto :no_cl
+:have_cl
+echo atkdaq: compiler OK
 
 if /i "%~1"=="/cmake" goto :with_cmake
 
@@ -102,8 +120,44 @@ echo atkdaq: built bin\atkdaq.exe - next: bin\atkdaq.exe probe (with the Kraken 
 exit /b 0
 
 :no_cl
-echo atkdaq: no C compiler found. Install the MSVC build tools ^(ATK's get_buildtools.bat^) and retry.
+echo atkdaq: NO USABLE C COMPILER - details in %ENVLOG%
+findstr /i /c:"error" "%ENVLOG%"
+where cl >nul 2>nul
+if errorlevel 1 goto :no_cl_at_all
+set "KITS=%ProgramFiles(x86)%\Windows Kits\10\Include"
+if not exist "%KITS%\*" goto :no_sdk
+echo   cl.exe is there, and so is the Windows SDK, but cl cannot compile a
+echo   three-line test even after vcvars64.bat. The lines above are what it
+echo   said. Try "x64 Native Tools Command Prompt for VS" from the Start
+echo   menu, then: cd /d "%~dp0" and build.bat. If that fails too, run ATK's
+echo   get_buildtools.bat as Administrator to repair the build tools.
 exit /b 1
+:no_sdk
+echo   cl.exe is there but the Windows SDK is not - the standard C headers
+echo   (stdio.h, assert.h, windows.h) live in it. Run ATK's
+echo   get_buildtools.bat as Administrator, then build.bat again.
+exit /b 1
+:no_cl_at_all
+echo   No cl.exe at all. Install the MSVC build tools - ATK's
+echo   get_buildtools.bat, as Administrator - then build.bat again.
+exit /b 1
+
+rem  :probe_cl LABEL - errorlevel 0 when cl.exe can compile AND link a C
+rem  file that includes stdio.h and windows.h. Logs what it finds.
+:probe_cl
+>> "%ENVLOG%" echo.
+>> "%ENVLOG%" echo --- probe: %~1 ---
+where cl >> "%ENVLOG%" 2>&1
+if errorlevel 1 exit /b 1
+>> "%ENVLOG%" echo INCLUDE=%INCLUDE%
+>> "%ENVLOG%" echo LIB=%LIB%
+> build\probe.c echo #include ^<stdio.h^>
+>> build\probe.c echo #include ^<windows.h^>
+>> build\probe.c echo int main(void) { return 0; }
+cl /nologo build\probe.c /Fo"build\probe.obj" /Fe"build\probe.exe" >> "%ENVLOG%" 2>&1
+if errorlevel 1 exit /b 1
+>> "%ENVLOG%" echo probe: compiled and linked
+exit /b 0
 
 :fail
 echo atkdaq: BUILD FAILED - the compiler output above says why.

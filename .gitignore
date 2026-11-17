@@ -6,3 +6,4 @@ __pycache__/
 *.atkq
 !tests/fixtures/*.atkq
 bench/*.log
+.git-commit-message.txt

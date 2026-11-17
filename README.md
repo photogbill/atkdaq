@@ -37,6 +37,10 @@ bin\atkdaq_core.dll     the computing core, for the cross-check tests
 bin\atkdaq_smoke.exe    the C smoke test (build.bat runs it)
 ```
 
+If it stops with "NO USABLE C COMPILER", the reason and what to do are printed
+under it; `build\build_env.log` holds the detail (which `cl.exe`, `INCLUDE`,
+`LIB`, and what `vcvars64.bat` said).
+
 `build.bat /cmake` uses CMake instead. On Linux, run `./build.sh`, which uses
 the system libusb. ATK's `get_atkdaq.bat` clones this repo into
 `vendor\atkdaq`, builds it, and reports the result. It uses a sibling checkout
@@ -79,8 +83,8 @@ atkdaq probe [--seconds N] [--retune-test] [--t1 MINUTES]
 atkdaq enum | help-config | version
 
 options: --config FILE  --set KEY=VALUE  --device kraken|synth  --fc HZ
-         --gain TENTHS  --mode static|mobile  --frames N  --seconds S
-         --out FILE  --no-stdin
+         --gain TENTHS  --gains T0,T1,...  --mode static|mobile  --frames N
+         --seconds S  --out FILE  --no-stdin
 ```
 
 Settings come from a `key = value` file (`atkdaq.example.conf`) and then from
@@ -88,9 +92,34 @@ Settings come from a `key = value` file (`atkdaq.example.conf`) and then from
 line number.** A misspelt setting that is silently ignored is one you believe
 is in force when it is not. `atkdaq help-config` lists every key.
 
-**Commands on stdin**, one per line: `tune <hz>`, `gain <tenths_db>`, `sync`,
-`cal`, `check`, `noise on|off|auto`, `mode static|mobile`, `quiet`,
-`interval sync_check|cal <s>`, `status`, `quit`. EOF on stdin also quits.
+**Commands on stdin**, one per line: `tune <hz>`, `gain <tenths_db>`,
+`gain <ch> <tenths_db>`, `sync`, `cal`, `check`, `noise on|off|auto`,
+`mode static|mobile`, `quiet`, `interval sync_check|cal <s>`,
+`hold on|off|<s>|until <utc>`, `status`, `quit`. EOF on stdin also quits.
+
+**The consumer's hold (0.3.0, 2026-11-16).** A coherent integration (a
+passive radar CPI, 0.5–1 s) is ruined if the noise source switches in during
+it. `hold <seconds>` (`hold on` = 600 s, at most 3600; or `hold until <unix
+utc>`) keeps the policy's own noise-source work — periodic checks and
+recalibrations, the cal after a gain change or a retune — off the stream.
+What falls due meanwhile is announced once (`event=due what=cal …`) and runs
+when the consumer sends `quiet` (a gap it has chosen) or when the hold
+ends. `sync`, `cal` and `check` the consumer sends itself are never held,
+nor is the first sync after start. A hold must be renewed: a consumer that
+dies holding leaves a DAQ that recalibrates on its own again. `status` shows
+`held_s=` and `due=`.
+
+**Per-channel gain (2026-11-16).** `gain <tenths_db>` sets every tuner alike,
+as before. `gain <ch> <tenths_db>` sets one (channels count from 0), and
+`--gains 197,328,328,328,328` (key `gains_tenths_db`) sets them at start.
+Passive radar needs it: the reference channel holds the direct path ~30 dB
+above what a surveillance channel sees. Each channel's record in the frame
+header now carries its own gain (the record grew from 32 to 40 bytes; still
+wire version 1, and recordings made before still read), and the flag
+`GAIN_SPLIT` says the channels differ. A per-channel change is a gain change
+like any other: a new segment, the settle window, a recalibration. The
+`gain` event gives every channel's gain (`applied_ch=280,280,197,280,280`);
+`status` lists them (`gains=`).
 
 **Status on stderr**, one line per event, readable by both programs and
 people:
@@ -103,7 +132,7 @@ ATKDAQ event=status t=4.2 frames=81 dropped=0 overruns=0 seq=81 cal_state=calibr
 
 The events are `start device streaming noise proc_start sync cal check
 proc_fail delays_moved misaligned common_loss overrun stall retune gain mode
-interval status error fault exit`. `python/atkdaq/client.py` `parse_status`
+interval hold due status error fault exit`. `python/atkdaq/client.py` `parse_status`
 parses them.
 
 **Exit codes:**

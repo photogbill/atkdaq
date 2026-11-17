@@ -21,6 +21,18 @@
  * The policy lives in the DAQ so that a consumer that has crashed leaves a
  * coherent DAQ behind; the consumer can override every interval.
  *
+ * THE CONSUMER'S HOLD (2026-11-16, passive radar's ask 3). A coherent
+ * integration (a passive radar CPI, 0.5-1 s) is ruined by a noise-source
+ * window landing inside it. `hold` keeps the POLICY's own work (periodic
+ * checks and calibrations, the cal after a gain change or a retune, the wait
+ * for a static-mode resync) back until a stream time; what falls due meanwhile
+ * is announced once (sched_take_due -> event=due) and runs when the consumer
+ * says `quiet` (a gap it has chosen) or when the hold ends. The consumer's
+ * OWN requests (sync, cal, check) are never held: it chose the moment; nor is
+ * the first sync after start (a DAQ without its delays is no use). A hold
+ * is capped (daq.c: 3600 s) and has to be renewed, so a consumer that dies
+ * holding leaves a DAQ that recalibrates on its own again.
+ *
  * THE FAST-RETUNE HYPOTHESIS IS LEARNED, NOT ASSUMED. Until retunes have
  * been observed to preserve the integer delays `hyp_needed` times in a row,
  * every retune gets a full sync, and the sync's result is the observation.
@@ -60,6 +72,10 @@ typedef struct sched {
 	int calibrated_once;
 	int fail_count;
 	int64_t retry_ns;
+	int64_t hold_until_ns;    /* the consumer's hold: no policy work before this */
+	unsigned explicit_req;    /* pending bits the consumer asked for: never held */
+	unsigned due_reported;    /* pending bits already announced while held */
+	int quiet_once;           /* `quiet` while held: what is due runs now */
 } sched;
 
 void sched_init(sched *s, const atkdaq_config *c);
@@ -72,6 +88,12 @@ void sched_request(sched *s, proc_kind k);
 void sched_set_mode(sched *s, int mode);
 void sched_set_interval(sched *s, int what, int seconds);
 void sched_hold_noise(sched *s, int held);
+/* The consumer's hold until stream time `until_ns` (0 = off). */
+void sched_hold(sched *s, int64_t until_ns);
+int sched_held(const sched *s, int64_t now);
+/* While held: pending work not yet announced (SCHED_P_* bits), now marked
+ * announced. Call after sched_next. */
+unsigned sched_take_due(sched *s, int64_t now);
 /* A calibration found a whole-sample residual: the integer delays moved
  * under it. After a cal-only retune that refutes the §6 hypothesis; either
  * way a sync is due now, with no failure back-off. */

@@ -43,6 +43,7 @@ int control_parse(const char *line, command *out, char *err, int errlen)
 	const char *p = line;
 	double v;
 	memset(out, 0, sizeof(*out));
+	out->ch = -1;
 	if (!word(&p, w0, sizeof(w0)) || w0[0] == '#')
 		return 1;
 	word(&p, w1, sizeof(w1));
@@ -58,6 +59,17 @@ int control_parse(const char *line, command *out, char *err, int errlen)
 		return 0;
 	}
 	if (!strcasecmp(w0, "gain")) {
+		double c;
+		out->ch = -1;
+		if (w2[0]) {                    /* gain <ch> <tenths>: one channel */
+			if (number(w1, &c) != 0 || c < 0 || c >= ATKDAQ_MAX_CHANNELS || c != (int)c) {
+				snprintf(err, errlen, "gain <ch> <tenths> wants a channel 0..%d, got '%s'",
+				         ATKDAQ_MAX_CHANNELS - 1, w1);
+				return -1;
+			}
+			out->ch = (int)c;
+			strcpy(w1, w2);
+		}
 		if (number(w1, &v) != 0 || v < 0 || v > 600) {
 			snprintf(err, errlen, "gain wants tenths of a dB (e.g. 280 for 28.0 dB), got '%s'", w1);
 			return -1;
@@ -108,6 +120,33 @@ int control_parse(const char *line, command *out, char *err, int errlen)
 		out->ival = (int64_t)(v + 0.5);
 		return 0;
 	}
-	snprintf(err, errlen, "unknown command '%s' (tune gain sync cal check noise mode quiet interval status quit)", w0);
+	if (!strcasecmp(w0, "hold")) {
+		out->kind = CMD_HOLD;
+		if (!strcasecmp(w1, "off")) {
+			out->what = 2;
+			return 0;
+		}
+		if (!w1[0] || !strcasecmp(w1, "on")) {
+			out->ival = 600000;
+			return 0;
+		}
+		if (!strcasecmp(w1, "until")) {
+			if (number(w2, &v) != 0 || v < 1e9 || v > 1e11) {
+				snprintf(err, errlen, "hold until wants a UNIX UTC time in seconds, got '%s'", w2);
+				return -1;
+			}
+			out->what = 1;
+			out->ival = (int64_t)(v * 1000.0 + 0.5);
+			return 0;
+		}
+		if (number(w1, &v) != 0 || v < 0 || v > 3600) {
+			snprintf(err, errlen, "hold wants on, off, seconds (0-3600) or until <utc>, got '%s'", w1);
+			return -1;
+		}
+		out->what = v > 0 ? 0 : 2;
+		out->ival = (int64_t)(v * 1000.0 + 0.5);
+		return 0;
+	}
+	snprintf(err, errlen, "unknown command '%s' (tune gain sync cal check noise mode quiet interval hold status quit)", w0);
 	return -1;
 }

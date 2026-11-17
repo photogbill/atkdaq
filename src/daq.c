@@ -106,7 +106,8 @@ struct daq {
 	int64_t cal_t_ns;                  /* stream clock of the passport's measurement */
 	int cal_stale;
 	uint64_t fc_hz;
-	int gain_tenths;
+	int gain_tenths;                   /* channel 0's (the fixed header field) */
+	int gain_ch[ATKDAQ_MAX_CHANNELS];  /* every channel's, in force (2026-11-16) */
 	uint32_t pending_flags;
 	int misaligned;
 
@@ -118,10 +119,13 @@ struct daq {
 	uint64_t retune_from, retune_until;
 	int seg_change_pending;
 	uint64_t seg_change_at, seg_new_fc;
-	int seg_new_gain;
+	int seg_new_gain_ch[ATKDAQ_MAX_CHANNELS];
 	int deferred_tune;                 /* a tune/gain waiting for a procedure to end */
 	uint64_t deferred_fc;
-	int deferred_gain, deferred_gain_tenths;
+	/* gains asked for during a procedure, replayed when it ends, latest wins
+	 * per channel; an all-channel request clears the per-channel ones */
+	int dg_all, dg_all_tenths;
+	int dg_ch[ATKDAQ_MAX_CHANNELS], dg_ch_tenths[ATKDAQ_MAX_CHANNELS];
 
 	/* policy and procedures */
 	sched sch;
@@ -683,10 +687,14 @@ static void do_tune(daq *d, uint64_t fc)
 		return;
 	}
 	n_eff = eff_index(d, n_eff);
+	/* a gain change still waiting for its first frame keeps its new gains
+	 * (before 2026-11-16 this line reset them to the old gain, so a retune
+	 * right after a gain change made the header report the old gain) */
+	if (!d->seg_change_pending)
+		memcpy(d->seg_new_gain_ch, d->gain_ch, sizeof(d->gain_ch));
 	d->seg_change_pending = 1;
 	d->seg_change_at = n_eff;
 	d->seg_new_fc = fc;
-	d->seg_new_gain = d->gain_tenths;
 	d->retune_from = n_eff;
 	d->retune_until = n_eff + d->retune_settle_samples;
 	if (d->cal_state == ATKDAQ_CAL_CALIBRATED)
@@ -696,12 +704,36 @@ static void do_tune(daq *d, uint64_t fc)
 	log_event("retune", "fc_hz=%llu at=%llu", (unsigned long long)fc, (unsigned long long)n_eff);
 }
 
-static void do_gain(daq *d, int tenths)
+static void gain_list(const int *g, int n, char *out, int cap)
+{
+	int i, o = 0;
+	out[0] = 0;
+	for (i = 0; i < n && o < cap; i++)
+		o += snprintf(out + o, (size_t)(cap - o), "%s%d", i ? "," : "", g[i]);
+}
+
+/* ch = -1: every channel; ch >= 0: that channel only (2026-11-16). A
+ * per-channel change is a gain change like any other: new segment, RETUNE
+ * settle, the weights go stale and the policy recalibrates. */
+static void do_gain(daq *d, int ch, int tenths)
 {
 	uint64_t n_eff = ATKDAQ_UNKNOWN_INDEX;
-	int applied = tenths;
-	if (d->ops->set_gain(d->dev, tenths, &applied, &n_eff) != 0) {
-		log_event("error", "msg=\"gain %d failed on at least one channel\"", tenths);
+	int applied[ATKDAQ_MAX_CHANNELS];
+	char lst[ATKDAQ_MAX_CHANNELS * 6 + 8];
+	int i;
+	if (ch >= d->n) {
+		log_event("error", "msg=\"gain: there is no channel %d (this array has 0..%d)\"", ch,
+		          d->n - 1);
+		return;
+	}
+	for (i = 0; i < d->n; i++)
+		applied[i] = (ch < 0 || ch == i) ? tenths
+		             : (d->seg_change_pending ? d->seg_new_gain_ch[i] : d->gain_ch[i]);
+	if (d->ops->set_gain(d->dev, ch, tenths, applied, &n_eff) != 0) {
+		if (ch < 0)
+			log_event("error", "msg=\"gain %d failed on at least one channel\"", tenths);
+		else
+			log_event("error", "msg=\"gain %d failed on channel %d\"", tenths, ch);
 		return;
 	}
 	n_eff = eff_index(d, n_eff);
@@ -710,14 +742,49 @@ static void do_gain(daq *d, int tenths)
 		d->seg_new_fc = d->fc_hz;
 	d->seg_change_pending = 1;
 	d->seg_change_at = n_eff;
-	d->seg_new_gain = applied;
+	memcpy(d->seg_new_gain_ch, applied, sizeof(int) * (size_t)d->n);
 	d->retune_from = n_eff;
 	d->retune_until = n_eff + d->retune_settle_samples;
 	if (d->cal_state == ATKDAQ_CAL_CALIBRATED)
 		d->cal_state = ATKDAQ_CAL_SYNCED;
 	d->cal_stale = 1;
 	sched_on_gain(&d->sch, stream_now(d));
-	log_event("gain", "tenths_db=%d applied=%d at=%llu", tenths, applied, (unsigned long long)n_eff);
+	gain_list(applied, d->n, lst, (int)sizeof(lst));
+	/* applied= stays channel 0's number, as before; applied_ch= is every channel */
+	if (ch < 0)
+		log_event("gain", "ch=all tenths_db=%d applied=%d applied_ch=%s at=%llu", tenths,
+		          applied[0], lst, (unsigned long long)n_eff);
+	else
+		log_event("gain", "ch=%d tenths_db=%d applied=%d applied_ch=%s at=%llu", ch, tenths,
+		          applied[0], lst, (unsigned long long)n_eff);
+}
+
+static void defer_gain(daq *d, int ch, int tenths)
+{
+	int i;
+	if (ch < 0) {
+		d->dg_all = 1;
+		d->dg_all_tenths = tenths;
+		for (i = 0; i < ATKDAQ_MAX_CHANNELS; i++)
+			d->dg_ch[i] = 0;
+	} else if (ch < ATKDAQ_MAX_CHANNELS) {
+		d->dg_ch[ch] = 1;
+		d->dg_ch_tenths[ch] = tenths;
+	}
+}
+
+static void replay_deferred_gains(daq *d)
+{
+	int i;
+	if (d->dg_all) {
+		d->dg_all = 0;
+		do_gain(d, -1, d->dg_all_tenths);
+	}
+	for (i = 0; i < ATKDAQ_MAX_CHANNELS; i++)
+		if (d->dg_ch[i]) {
+			d->dg_ch[i] = 0;
+			do_gain(d, i, d->dg_ch_tenths[i]);
+		}
 }
 
 int daq_tune(daq *d, uint64_t fc)
@@ -760,12 +827,10 @@ static void handle_command(daq *d, const command *c)
 		daq_tune(d, (uint64_t)c->ival);
 		break;
 	case CMD_GAIN:
-		if (d->pr.stage != 0) {
-			d->deferred_gain = 1;
-			d->deferred_gain_tenths = (int)c->ival;
-		} else {
-			do_gain(d, (int)c->ival);
-		}
+		if (d->pr.stage != 0)
+			defer_gain(d, c->ch, (int)c->ival);
+		else
+			do_gain(d, c->ch, (int)c->ival);
 		break;
 	case CMD_SYNC:
 		sched_request(&d->sch, PROC_FULL);
@@ -790,6 +855,25 @@ static void handle_command(daq *d, const command *c)
 		sched_set_interval(&d->sch, c->what, (int)c->ival);
 		log_event("interval", "what=%s seconds=%d", c->what ? "cal" : "sync_check", (int)c->ival);
 		break;
+	case CMD_HOLD: {
+		int64_t now = stream_now(d);      /* the policy's clock, before or after start */
+		double secs = 0.0;
+		if (c->what == 1)
+			secs = (double)c->ival / 1000.0 - (double)plat_utc_ns() / 1e9;
+		else if (c->what == 0)
+			secs = (double)c->ival / 1000.0;
+		if (secs > 3600.0)
+			secs = 3600.0;
+		if (secs <= 0.0) {
+			sched_hold(&d->sch, 0);
+			log_event("hold", "state=off");
+		} else {
+			sched_hold(&d->sch, now + (int64_t)(secs * 1e9));
+			log_event("hold", "state=on seconds=%.1f msg=\"no noise-source work before then; what "
+			          "falls due is announced and runs on quiet\"", secs);
+		}
+		break;
+	}
 	case CMD_STATUS:
 		status_line(d);
 		break;
@@ -936,7 +1020,8 @@ static void assemble_frame(daq *d)
 		d->segment++;
 		d->seg_start_s0 = s0;
 		d->fc_hz = d->seg_new_fc;
-		d->gain_tenths = d->seg_new_gain;
+		memcpy(d->gain_ch, d->seg_new_gain_ch, sizeof(int) * (size_t)d->n);
+		d->gain_tenths = d->gain_ch[0];
 		d->seg_change_pending = 0;
 		d->pending_flags |= ATKDAQ_F_SEGMENT_START;
 	}
@@ -996,6 +1081,9 @@ static void assemble_frame(daq *d)
 	for (i = 0; i < d->n; i++)
 		if ((int)chs[i].clip >= d->cfg.clip_flag_thresh)
 			flags |= ATKDAQ_F_CLIPPED;
+	for (i = 1; i < d->n; i++)
+		if (d->gain_ch[i] != d->gain_ch[0])
+			flags |= ATKDAQ_F_GAIN_SPLIT;
 
 	memset(&h, 0, sizeof(h));
 	h.fmt = ATKDAQ_FMT_CI8;
@@ -1035,6 +1123,7 @@ static void assemble_frame(daq *d)
 		chs[i].w_im = d->ch[i].w_im;
 		chs[i].drops = d->ch[i].drops;
 		chs[i].sample_count = rx(d, i);
+		chs[i].gain_tenths_db = (int16_t)d->gain_ch[i];
 	}
 	atkdaq_hdr_pack(buf, d->hdr_bytes, &h, chs, d->n);
 
@@ -1139,20 +1228,24 @@ static void check_drops(daq *d)
 static void status_line(daq *d)
 {
 	daq_stats s;
-	char rates[256];
+	char rates[256], gains[ATKDAQ_MAX_CHANNELS * 6 + 8];
 	int i, o = 0;
 	daq_get_stats(d, &s);
 	for (i = 0; i < d->n; i++)
 		o += snprintf(rates + o, sizeof(rates) - o, "%s%.0f", i ? "," : "", s.rate_sps[i]);
+	gain_list(d->gain_ch, d->n, gains, (int)sizeof(gains));
 	log_event("status",
 	          "t=%.1f frames=%llu dropped=%llu overruns=%llu seq=%u cal_state=%s passport=%u "
-	          "spread_deg=%.2f misaligned=%d noise=%d fc_hz=%llu gain_tenths=%d mode=%s segment=%u "
-	          "rates=%s queue=%d",
+	          "spread_deg=%.2f misaligned=%d noise=%d fc_hz=%llu gain_tenths=%d gains=%s mode=%s "
+	          "segment=%u rates=%s queue=%d held_s=%.1f due=%u",
 	          s.stream_seconds, (unsigned long long)s.frames_out, (unsigned long long)s.frames_dropped,
 	          (unsigned long long)s.overruns, d->seq, cal_name(d->cal_state), d->passport,
 	          d->cal_state == ATKDAQ_CAL_NONE ? -1.0 : d->spread_cdeg / 100.0, d->misaligned,
-	          d->noise_on, (unsigned long long)d->fc_hz, d->gain_tenths,
-	          d->sch.mode ? "mobile" : "static", d->segment, rates, d->q_count);
+	          d->noise_on, (unsigned long long)d->fc_hz, d->gain_tenths, gains,
+	          d->sch.mode ? "mobile" : "static", d->segment, rates, d->q_count,
+	          sched_held(&d->sch, stream_now(d)) ?
+	              (double)(d->sch.hold_until_ns - stream_now(d)) / 1e9 : 0.0,
+	          d->sch.pending);
 }
 
 /* ------------------------------------------------------------------------ */
@@ -1179,7 +1272,9 @@ daq *daq_create(const atkdaq_config *cfg, const char *out, int read_stdin, char 
 	d->settle_samples = (uint64_t)cfg->settle_ms * cfg->fs_hz / 1000u;
 	d->retune_settle_samples = (uint64_t)cfg->retune_settle_ms * cfg->fs_hz / 1000u;
 	d->fc_hz = cfg->fc_hz;
-	d->gain_tenths = cfg->gain_tenths;
+	for (i = 0; i < d->n; i++)
+		d->gain_ch[i] = atkdaq_config_gain(cfg, i);
+	d->gain_tenths = d->gain_ch[0];
 	d->noise_held = -1;
 	d->cal_state = ATKDAQ_CAL_NONE;
 	d->spread_cdeg = 0xFFFF;
@@ -1260,10 +1355,14 @@ int daq_start(daq *d, char *err, int errlen)
 		d->ops->set_rings(d->dev, rings, d->n);
 	}
 	d->ops->describe(d->dev, desc, sizeof(desc));
-	log_event("device", "kind=%s channels=%d fc_hz=%llu fs_hz=%u gain_tenths=%d frame_ms=%d "
-	                    "samples_per_ch=%u out=\"%s\" desc=\"%s\"",
-	          d->ops->name, d->n, (unsigned long long)d->fc_hz, d->cfg.fs_hz, d->gain_tenths,
-	          d->cfg.frame_ms, d->spc, d->out_desc, desc);
+	{
+		char gl[ATKDAQ_MAX_CHANNELS * 6 + 8];
+		gain_list(d->gain_ch, d->n, gl, (int)sizeof(gl));
+		log_event("device", "kind=%s channels=%d fc_hz=%llu fs_hz=%u gain_tenths=%d gains=%s "
+		                    "frame_ms=%d samples_per_ch=%u out=\"%s\" desc=\"%s\"",
+		          d->ops->name, d->n, (unsigned long long)d->fc_hz, d->cfg.fs_hz, d->gain_tenths,
+		          gl, d->cfg.frame_ms, d->spc, d->out_desc, desc);
+	}
 	if (plat_thread_start(&d->writer_th, writer_main, d) != 0) {
 		snprintf(err, errlen, "cannot start the writer thread");
 		return 7;
@@ -1314,12 +1413,17 @@ int daq_loop(daq *d, int (*stop_fn)(daq *d, void *ctx), void *ctx)
 					d->deferred_tune = 0;
 					do_tune(d, d->deferred_fc);
 				}
-				if (d->deferred_gain) {
-					d->deferred_gain = 0;
-					do_gain(d, d->deferred_gain_tenths);
-				}
+				replay_deferred_gains(d);
 				if (d->pr.stage == 0) {
 					proc_kind k = sched_next(&d->sch, now);
+					unsigned due = sched_take_due(&d->sch, now);
+					if (due)
+						log_event("due", "what=%s%s%s held_s=%.1f msg=\"held: send quiet to run it "
+						          "now, or it runs when the hold ends\"",
+						          (due & SCHED_P_FULL) ? "sync," : "",
+						          (due & SCHED_P_CHECK) ? "check," : "",
+						          (due & SCHED_P_CAL) ? "cal" : "",
+						          (double)(d->sch.hold_until_ns - now) / 1e9);
 					if (k != PROC_NONE)
 						proc_begin(d, k);
 				}

@@ -371,3 +371,135 @@ def test_quit_on_stdin_and_on_eof(exe):
     for _ in s2.frames():
         pass
     assert s2.proc.wait(20) == 0
+
+
+
+# ---------------------------------------------------------------------------
+# per-channel gain (2026-11-16; passive radar's ask 1)
+
+def _wdb(h):
+    return 20 * np.log10(np.abs(h.weights))
+
+
+def test_per_channel_gain_reaches_the_header_and_the_weights(exe):
+    """`gain 2 197` on a running array (28.0 -> 19.7 dB on channel 2 only):
+    a new segment whose header says so channel by channel (GAIN_SPLIT), the
+    settle window, a recalibration — and the new weights show channel 2
+    alone 8.3 dB quieter. Then `gain 280` puts every channel back together."""
+    with open_stream(FAST + PLANT + ["--seconds", "90"], exe=exe) as s:
+        hdrs = []
+        stop = threading.Event()
+
+        def reader():
+            for fr in s.frames():
+                hdrs.append(fr.header)
+                if stop.is_set():
+                    break
+
+        t = threading.Thread(target=reader, daemon=True)
+        t.start()
+        assert s.wait_event("sync", 30)
+        end = time.monotonic() + 20
+        while time.monotonic() < end and not any(h.usable_for_df for h in hdrs):
+            time.sleep(0.05)
+        before = [h for h in hdrs if h.usable_for_df][-1]
+        assert before.gains_tenths_db == [280] * 5 and not before.has(F.F_GAIN_SPLIT)
+
+        mark_e, mark_h = len(s.events), len(hdrs)
+        s.control.gain(197, ch=2)
+        g = s.wait_event("gain", 10, after=mark_e)
+        assert g and g["ch"] == "2" and g["applied_ch"] == "280,280,197,280,280", g
+        cal = None
+        end = time.monotonic() + 30
+        while time.monotonic() < end and cal is None:
+            cal = next((e for e in s.events[mark_e:] if e.get("event") in ("cal", "sync")), None)
+            time.sleep(0.05)
+        assert cal is not None, "no recalibration after a per-channel gain change"
+        end = time.monotonic() + 20
+        while time.monotonic() < end and not any(
+                h.usable_for_df and h.passport > before.passport for h in hdrs[mark_h:]):
+            time.sleep(0.05)
+        s.control.send("status")
+        st = s.wait_event("status", 10, after=mark_e)
+
+        mark_e2, mark_h2 = len(s.events), len(hdrs)
+        s.control.gain(280)
+        assert s.wait_event("gain", 10, after=mark_e2)
+        end = time.monotonic() + 20
+        while time.monotonic() < end and not any(
+                h.has(F.F_SEGMENT_START) for h in hdrs[mark_h2:]):
+            time.sleep(0.05)
+        time.sleep(0.5)
+        stop.set()
+
+    after_cmd = hdrs[mark_h:mark_h2]
+    seg = next(h for h in after_cmd if h.has(F.F_SEGMENT_START))
+    assert seg.gains_tenths_db == [280, 280, 197, 280, 280]
+    assert seg.has(F.F_GAIN_SPLIT) and seg.gain_tenths_db == 280      # fixed part = channel 0
+    assert seg.has(F.F_RETUNE) and seg.has(F.F_CAL_STALE)
+    after = [h for h in after_cmd if h.usable_for_df and h.passport > before.passport]
+    assert after, "nothing usable after the recalibration"
+    d = _wdb(after[-1]) - _wdb(before)
+    # w maps channel i onto channel 0: a chain 8.3 dB quieter needs 8.3 dB more
+    # weight (the synthetic chain tracks a step to within ±0.3 dB)
+    assert d[2] == pytest.approx(8.3, abs=0.45), d
+    assert np.all(np.abs(np.delete(d, 2)) < 0.1), d
+    assert st and st.get("gains") == "280,280,197,280,280", st
+    back = [h for h in hdrs[mark_h2:] if h.has(F.F_SEGMENT_START)]
+    assert back and back[0].gains_tenths_db == [280] * 5 and not back[0].has(F.F_GAIN_SPLIT)
+
+
+def test_a_channel_set_hot_clips_alone_and_says_so(exe):
+    """Per-channel gains from the start (--gains): channel 3 at 49.6 dB, the
+    rest at 28.0, a -20 dBFS emitter. Channel 3's samples hit the rail; the
+    clip count in its record says so and CLIPPED is raised; the other records
+    stay at zero. That per-channel, per-frame count is passive radar's ask 2:
+    it was already in the wire format."""
+    args = FAST + PLANT + ["--gains", "280,280,280,496,280",
+                           "--set", "synth.emitter=300000,-20,0,72,144,216,288",
+                           "--frames", "30", "--no-stdin"]
+    rc, hs, evs, _ = run(exe, args)
+    assert rc == 0, evs
+    dev = ev(evs, "device")[0]
+    assert dev["gains"] == "280,280,280,496,280"
+    assert all(h.gains_tenths_db == [280, 280, 280, 496, 280] for h in hs)
+    assert all(h.has(F.F_GAIN_SPLIT) for h in hs)
+    on_air = [h for h in hs if not h.has(F.F_NOISE_ON)]
+    assert on_air
+    for h in on_air:
+        clips = [c.clip for c in h.channels]
+        assert clips[3] > 1000 and h.has(F.F_CLIPPED), clips
+        assert clips[0] == clips[1] == clips[2] == clips[4] == 0, clips
+
+
+def test_the_consumers_hold_keeps_calibrations_out_until_quiet(exe):
+    """Passive radar's ask 3: with `hold`, the policy's periodic calibration
+    does not land in the stream; it is announced as due, and runs when the
+    consumer says `quiet` (a gap it chose)."""
+    with open_stream(FAST + PLANT + ["--set", "cal_interval_static_s=1", "--seconds", "60"],
+                     exe=exe) as s:
+        hdrs = []
+        t = threading.Thread(target=lambda: [hdrs.append(fr.header) for fr in s.frames()],
+                             daemon=True)
+        t.start()
+        assert s.wait_event("cal", 30)                  # the start-up sync + cal
+        mark = len(s.events)
+        s.control.hold(30)
+        h = s.wait_event("hold", 10, after=mark)
+        assert h and h["state"] == "on"
+        due = s.wait_event("due", 20, after=mark)
+        assert due and "cal" in due["what"]
+        n_hdr = len(hdrs)
+        time.sleep(1.0)                                 # held: no noise-source frames
+        held = hdrs[n_hdr:]
+        cals_held = [e for e in s.events[mark:] if e.get("event") == "cal"]
+        mark2 = len(s.events)
+        s.control.quiet()
+        ran = s.wait_event("cal", 20, after=mark2)
+        mark3 = len(s.events)
+        s.control.hold("off")
+        off = s.wait_event("hold", 10, after=mark3)
+    assert held and not any(x.has(F.F_NOISE_ON) for x in held)
+    assert not cals_held
+    assert ran is not None
+    assert off and off["state"] == "off"

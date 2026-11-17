@@ -37,7 +37,7 @@ extern "C" {
 
 /* Bumped whenever a function below changes signature or meaning; the ctypes
  * binding refuses a library that disagrees. */
-#define ATKDAQ_CORE_ABI 1
+#define ATKDAQ_CORE_ABI 2   /* 2 (2026-11-16): atkdaq_ch grew to 40 bytes (per-channel gain) */
 
 ATKDAQ_API int         atkdaq_core_abi(void);
 ATKDAQ_API const char *atkdaq_version(void);

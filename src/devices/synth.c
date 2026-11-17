@@ -133,8 +133,9 @@ struct atkdaq_dev {
 	plat_mutex lock;
 	uint64_t g_committed;                 /* index at which the NEXT request applies */
 	int noise_on, req_noise;              /* req_noise: -1 none, 0/1 wanted */
-	int req_retune, req_gain, req_gain_tenths;
-	int gain_tenths;
+	int req_retune;
+	int req_gain[ATKDAQ_MAX_CHANNELS], req_gain_tenths[ATKDAQ_MAX_CHANNELS];
+	int gain_tenths[ATKDAQ_MAX_CHANNELS];         /* each tuner's own gain (2026-11-16) */
 	uint64_t fc_hz;
 
 	/* run */
@@ -151,6 +152,18 @@ struct atkdaq_dev {
 	uint8_t *xfer;
 };
 
+static const int R820T_GAINS[] = {0, 9, 14, 27, 37, 77, 87, 125, 144, 157, 166, 197, 207, 229, 254,
+                                   280, 297, 328, 338, 364, 372, 386, 402, 421, 434, 439, 445, 480, 496};
+
+static int nearest_gain(int tenths)
+{
+	int i, best = R820T_GAINS[0];
+	for (i = 0; i < (int)(sizeof(R820T_GAINS) / sizeof(R820T_GAINS[0])); i++)
+		if (abs(R820T_GAINS[i] - tenths) < abs(best - tenths))
+			best = R820T_GAINS[i];
+	return best;
+}
+
 static void apply_retune(atkdaq_dev *d)
 {
 	int i;
@@ -161,18 +174,15 @@ static void apply_retune(atkdaq_dev *d)
 			d->lost[i] += (long)(rng_u64(&d->rng) % 3u);   /* 0..2 samples */
 }
 
-static void apply_gain(atkdaq_dev *d, int tenths)
+static void apply_gain(atkdaq_dev *d, int i, int tenths)
 {
-	int i;
-	double step_db = (tenths - d->gain_tenths) / 10.0;
-	for (i = 0; i < d->n_ch; i++) {
-		/* each chain tracks the step to within a few tenths of a dB and a
-		 * few degrees — which is why a gain change needs a recalibration */
-		double err_db = (rng_unit(&d->rng) - 0.5) * 0.6;
-		d->gain[i] *= pow(10.0, (step_db + err_db) / 20.0);
-		d->phase[i] += (rng_unit(&d->rng) - 0.5) * 10.0 * M_PI / 180.0;
-	}
-	d->gain_tenths = tenths;
+	/* the chain tracks the step to within a few tenths of a dB and a few
+	 * degrees — which is why a gain change needs a recalibration */
+	double step_db = (tenths - d->gain_tenths[i]) / 10.0;
+	double err_db = (rng_unit(&d->rng) - 0.5) * 0.6;
+	d->gain[i] *= pow(10.0, (step_db + err_db) / 20.0);
+	d->phase[i] += (rng_unit(&d->rng) - 0.5) * 10.0 * M_PI / 180.0;
+	d->gain_tenths[i] = tenths;
 }
 
 /* Generate one block for every channel and append it to the FIFOs. */
@@ -192,10 +202,11 @@ static void generate_block(atkdaq_dev *d)
 		apply_retune(d);
 		d->req_retune = 0;
 	}
-	if (d->req_gain) {
-		apply_gain(d, d->req_gain_tenths);
-		d->req_gain = 0;
-	}
+	for (i = 0; i < d->n_ch; i++)
+		if (d->req_gain[i]) {
+			apply_gain(d, i, d->req_gain_tenths[i]);
+			d->req_gain[i] = 0;
+		}
 	noise_on = d->noise_on;
 	g0 = d->g_gen;
 	/* anything requested from now on lands on the block after this one */
@@ -404,14 +415,18 @@ static int synth_open(atkdaq_dev **out, const atkdaq_config *cfg, char *err, int
 	while (d->block < 16384 && (double)d->block < d->fs * 0.0068)
 		d->block <<= 1;
 	d->fc_hz = cfg->fc_hz;
-	d->gain_tenths = cfg->gain_tenths;
 	mn = cfg->synth_start[0];
 	for (i = 0; i < d->n_ch; i++)
 		if (cfg->synth_start[i] < mn)
 			mn = cfg->synth_start[i];
 	for (i = 0; i < d->n_ch; i++) {
 		d->start[i] = cfg->synth_start[i] - mn;
-		d->gain[i] = pow(10.0, cfg->synth_gain_db[i] / 20.0);
+		/* a channel configured away from the common gain starts that much
+		 * louder or quieter (gains_tenths_db); synth.gain_db is the planted
+		 * receiver error on top */
+		d->gain_tenths[i] = nearest_gain(atkdaq_config_gain(cfg, i));
+		d->gain[i] = pow(10.0, (cfg->synth_gain_db[i]
+		                        + (d->gain_tenths[i] - nearest_gain(cfg->gain_tenths)) / 10.0) / 20.0);
 		d->phase[i] = cfg->synth_phase_deg[i] * M_PI / 180.0;
 		d->frac[i] = cfg->synth_frac[i];
 	}
@@ -522,26 +537,21 @@ static int synth_tune(atkdaq_dev *d, uint64_t fc_hz, uint64_t *n_eff)
 	return 0;
 }
 
-static const int R820T_GAINS[] = {0, 9, 14, 27, 37, 77, 87, 125, 144, 157, 166, 197, 207, 229, 254,
-                                   280, 297, 328, 338, 364, 372, 386, 402, 421, 434, 439, 445, 480, 496};
-
-static int nearest_gain(int tenths)
+static int synth_set_gain(atkdaq_dev *d, int ch, int tenths, int *applied, uint64_t *n_eff)
 {
-	int i, best = R820T_GAINS[0];
-	for (i = 0; i < (int)(sizeof(R820T_GAINS) / sizeof(R820T_GAINS[0])); i++)
-		if (abs(R820T_GAINS[i] - tenths) < abs(best - tenths))
-			best = R820T_GAINS[i];
-	return best;
-}
-
-static int synth_set_gain(atkdaq_dev *d, int tenths, int *applied, uint64_t *n_eff)
-{
-	int g = nearest_gain(tenths);
+	int g = nearest_gain(tenths), i;
+	if (ch >= d->n_ch)
+		return -1;
 	plat_mutex_lock(&d->lock);
-	d->req_gain = 1;
-	d->req_gain_tenths = g;
-	if (applied)
-		*applied = g;
+	for (i = 0; i < d->n_ch; i++) {
+		if (ch < 0 || ch == i) {
+			d->req_gain[i] = 1;
+			d->req_gain_tenths[i] = g;
+		}
+		/* what each tuner WILL report once the request is in force */
+		if (applied)
+			applied[i] = d->req_gain[i] ? d->req_gain_tenths[i] : d->gain_tenths[i];
+	}
 	if (n_eff)
 		*n_eff = effective_index(d);
 	plat_mutex_unlock(&d->lock);

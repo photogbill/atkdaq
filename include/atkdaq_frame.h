@@ -34,6 +34,12 @@
  * existing field is a new `version`, and a reader refuses a version it does
  * not know, saying which it wanted.
  *
+ * The first such append (2026-11-16, still version 1): the channel record
+ * grew from 32 to 40 bytes to carry each channel's own gain (see PER-CHANNEL
+ * GAIN below). Writers emit 40; readers accept any ch_stride >= 32
+ * (ATKDAQ_CH_STRIDE_V1) and take a 32-byte record's gain from the fixed
+ * part, so recordings made before the change read exactly as they did.
+ *
  * INTEGRITY. hdr_crc32 is the CRC-32 (IEEE 802.3, the one zlib.crc32
  * computes) of the hdr_bytes header bytes with the crc field itself set to
  * zero. A reader that loses its place — a partial read, garbage on the pipe,
@@ -97,6 +103,27 @@
  * segment.
  *
  * ---------------------------------------------------------------------------
+ * PER-CHANNEL GAIN (appended 2026-11-16; passive radar's ask 1)
+ * ---------------------------------------------------------------------------
+ * `gain <tenths>` sets every tuner alike, as before; `gain <ch> <tenths>` sets
+ * one. Passive radar needs the second: the reference channel holds the direct
+ * path ~30 dB above what a surveillance channel sees, and one gain for both
+ * either clips the reference or wastes the surveillance channel's bits.
+ *
+ *   * atkdaq_ch.gain_tenths_db — THIS channel's tuner gain as read back from
+ *     the tuner after the last change (an R820T snaps to its nearest step).
+ *   * atkdaq_hdr.gain_tenths_db — channel 0's gain. It is every channel's
+ *     gain exactly when ATKDAQ_F_GAIN_SPLIT is clear, which is the only case
+ *     a consumer written before the split ever sees.
+ *   * ATKDAQ_F_GAIN_SPLIT — the channels are NOT all at one gain; read each
+ *     record. A consumer that applies one gain to every channel must check it.
+ *
+ * A per-channel change is a gain change like any other: a new segment, the
+ * RETUNE settle window, and a recalibration (each chain tracks a step to a few
+ * tenths of a dB and a few degrees, so the weights are stale). A calibration
+ * cache, when it exists (ATKDAQ_PLAN §12 ask 1), keys on the whole gain vector.
+ *
+ * ---------------------------------------------------------------------------
  * RULES THE FLAGS ENCODE
  * ---------------------------------------------------------------------------
  *  * NOISE_ON — the payload is the calibration noise source, not the
@@ -118,6 +145,12 @@
  *  * SYNTHETIC — produced by the synthetic test device, never by antennas.
  *    Set on every frame of a synthetic stream so a fixture can never be
  *    mistaken for a capture.
+ *  * CLIPPED — some channel's `clip` count in this frame reached
+ *    clip_flag_thresh. `clip` counts samples whose I or Q sits at the 8-bit
+ *    rail AFTER the RTL2832U's decimation; clipping inside its ADC is smeared
+ *    by the decimator, so this is a coarse overload alarm, not a measure of
+ *    ADC headroom.
+ *  * GAIN_SPLIT — see PER-CHANNEL GAIN.
  */
 #ifndef ATKDAQ_FRAME_H
 #define ATKDAQ_FRAME_H
@@ -132,7 +165,8 @@ extern "C" {
 #define ATKDAQ_VERSION          1
 #define ATKDAQ_MAX_CHANNELS     16
 #define ATKDAQ_FIXED_BYTES      96
-#define ATKDAQ_CH_STRIDE        32
+#define ATKDAQ_CH_STRIDE        40  /* what this writer emits */
+#define ATKDAQ_CH_STRIDE_V1     32  /* the smallest record a reader accepts (before 2026-11-16) */
 
 /* fmt */
 #define ATKDAQ_FMT_CI8          0   /* int8 I,Q interleaved; value = raw_u8 - 128 */
@@ -147,6 +181,7 @@ extern "C" {
 #define ATKDAQ_F_CLIPPED        (1u << 6)   /* some channel's clip count >= the clip threshold */
 #define ATKDAQ_F_DISCONTINUITY  (1u << 7)
 #define ATKDAQ_F_SYNTHETIC      (1u << 8)
+#define ATKDAQ_F_GAIN_SPLIT     (1u << 9)   /* channels at different gains: read each record */
 
 /* cal_state */
 #define ATKDAQ_CAL_NONE         0
@@ -185,7 +220,7 @@ typedef struct atkdaq_hdr {
 	uint32_t cal_age_ms;        /* 56 time since the passport's measurement */
 	uint16_t spread_cdeg;       /* 60 post-cal residual phase spread, centi-degrees (0xFFFF = none) */
 	uint16_t sync_conf;         /* 62 0..65535 sync confidence (peak-to-next, see sync.c) */
-	int16_t  gain_tenths_db;    /* 64 identical on all channels by construction */
+	int16_t  gain_tenths_db;    /* 64 channel 0's gain; every channel's unless GAIN_SPLIT */
 	uint16_t mode;              /* 66 ATKDAQ_MODE_* */
 	uint32_t payload_bytes;     /* 68 n_channels * samples_per_ch * 2 */
 	uint64_t stream_sample0;    /* 72 channel-0 raw index of this frame's first sample */
@@ -203,6 +238,10 @@ typedef struct atkdaq_ch {
 	uint32_t drops;             /* 16 samples believed lost on this channel since the last sync */
 	uint32_t clip;              /* 20 samples in THIS frame with I or Q at the ADC rail */
 	uint64_t sample_count;      /* 24 raw samples received on this channel since stream start */
+	/* appended 2026-11-16 (record 32 -> 40 bytes; still version 1) */
+	int16_t  gain_tenths_db;    /* 32 this channel's tuner gain, as read back */
+	uint16_t reserved16;        /* 34 zero */
+	uint32_t reserved32;        /* 36 zero */
 } atkdaq_ch;
 
 #define ATKDAQ_HDR_BYTES(n)     (ATKDAQ_FIXED_BYTES + (n) * ATKDAQ_CH_STRIDE)

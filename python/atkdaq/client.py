@@ -72,7 +72,9 @@ class Control:
                 self._p.stdin.flush()
 
     def tune(self, hz: float) -> None: self.send(f"tune {int(round(hz))}")
-    def gain(self, tenths_db: int) -> None: self.send(f"gain {int(tenths_db)}")
+    def gain(self, tenths_db: int, ch: int | None = None) -> None:
+        """Every channel (ch None), or one channel (2026-11-16)."""
+        self.send(f"gain {int(tenths_db)}" if ch is None else f"gain {int(ch)} {int(tenths_db)}")
     def sync(self) -> None: self.send("sync")
     def cal(self) -> None: self.send("cal")
     def check(self) -> None: self.send("check")
@@ -80,6 +82,14 @@ class Control:
     def mode(self, m: str) -> None: self.send(f"mode {m}")
     def quiet(self) -> None: self.send("quiet")
     def interval(self, what: str, seconds: int) -> None: self.send(f"interval {what} {int(seconds)}")
+
+    def hold(self, seconds: float | str = "on", until_utc: float | None = None) -> None:
+        """Keep the policy's noise-source work off the stream (passive radar's
+        ask 3): hold("on") = 600 s, hold(30), hold("off"), hold(until_utc=t)."""
+        if until_utc is not None:
+            self.send(f"hold until {until_utc:.3f}")
+        else:
+            self.send(f"hold {seconds}")
     def status(self) -> None: self.send("status")
     def quit(self) -> None: self.send("quit")
 

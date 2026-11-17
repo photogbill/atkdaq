@@ -51,7 +51,11 @@ typedef struct atkdaq_dev_ops {
 	int (*start)(atkdaq_dev *d, atkdaq_on_data on_data, atkdaq_on_fault on_fault, void *user);
 	void (*stop)(atkdaq_dev *d);
 	int (*tune)(atkdaq_dev *d, uint64_t fc_hz, uint64_t *n_effective);
-	int (*set_gain)(atkdaq_dev *d, int tenths_db, int *applied_tenths, uint64_t *n_effective);
+	/* ch = -1: every channel; ch >= 0: that channel only (2026-11-16). On
+	 * success applied_tenths[0..n-1] holds EVERY channel's gain as the tuner
+	 * now reports it (an R820T snaps to its nearest step). */
+	int (*set_gain)(atkdaq_dev *d, int ch, int tenths_db, int *applied_tenths,
+	                uint64_t *n_effective);
 	int (*noise)(atkdaq_dev *d, int on, uint64_t *n_effective);
 	/* 1 = every tuner reports lock, 0 = some tuner does not, -1 = cannot tell */
 	int (*pll_locked)(atkdaq_dev *d);

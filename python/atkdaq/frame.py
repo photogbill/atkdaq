@@ -32,7 +32,8 @@ import numpy as np
 MAGIC = b"ATKQ"
 VERSION = 1
 FIXED_BYTES = 96
-CH_STRIDE = 32
+CH_STRIDE = 40          # what atkdaq writes (2026-11-16: + per-channel gain)
+CH_STRIDE_V1 = 32       # the smallest record a reader accepts (recordings before then)
 MAX_CHANNELS = 16
 
 FMT_CI8 = 0
@@ -46,11 +47,13 @@ F_RETUNE = 1 << 5
 F_CLIPPED = 1 << 6
 F_DISCONTINUITY = 1 << 7
 F_SYNTHETIC = 1 << 8
+F_GAIN_SPLIT = 1 << 9   # channels at different gains: read each channel record
 
 FLAG_NAMES = {F_MISALIGNED: "MISALIGNED", F_NOISE_ON: "NOISE_ON",
               F_SEGMENT_START: "SEGMENT_START", F_CAL_STALE: "CAL_STALE",
               F_OVERRUN: "OVERRUN", F_RETUNE: "RETUNE", F_CLIPPED: "CLIPPED",
-              F_DISCONTINUITY: "DISCONTINUITY", F_SYNTHETIC: "SYNTHETIC"}
+              F_DISCONTINUITY: "DISCONTINUITY", F_SYNTHETIC: "SYNTHETIC",
+              F_GAIN_SPLIT: "GAIN_SPLIT"}
 
 CAL_NONE, CAL_SYNCED, CAL_CALIBRATED, CAL_MISALIGNED, CAL_CALIBRATING = range(5)
 CAL_NAMES = {0: "none", 1: "synced", 2: "calibrated", 3: "misaligned",
@@ -68,9 +71,11 @@ MODE_STATIC, MODE_MOBILE = 0, 1
 #  68 payload_bytes I | 72 stream_sample0 Q | 80 seg_sample0 Q
 #  88 hdr_crc32 I | 92 reserved I
 FIXED = struct.Struct("<4sHHHHBBBBIIqQIIIIIHHhHIQQII")
-CHREC = struct.Struct("<ifffIIQ")   # delay frac_delay w_re w_im drops clip sample_count
+# delay frac_delay w_re w_im drops clip sample_count | gain_tenths_db reserved16 reserved32
+CHREC = struct.Struct("<ifffIIQhHI")
+CHREC_V1 = struct.Struct("<ifffIIQ")  # the first 32 bytes: all a pre-2026-11-16 record holds
 assert FIXED.size == FIXED_BYTES
-assert CHREC.size == CH_STRIDE
+assert CHREC.size == CH_STRIDE and CHREC_V1.size == CH_STRIDE_V1
 
 
 class FrameError(ValueError):
@@ -89,6 +94,7 @@ class Channel:
     drops: int
     clip: int
     sample_count: int
+    gain_tenths_db: int = 0    # this channel's tuner gain (the fixed part's for old records)
 
 
 @dataclass
@@ -153,6 +159,12 @@ class Header:
         return np.array([c.frac_delay for c in self.channels], dtype=np.float64)
 
     @property
+    def gains_tenths_db(self) -> list:
+        """Every channel's gain. Identical (and equal to gain_tenths_db) unless
+        GAIN_SPLIT is set."""
+        return [c.gain_tenths_db for c in self.channels]
+
+    @property
     def usable_for_df(self) -> bool:
         """Calibrated, aligned, antennas connected, tuning settled — the one
         test every direction-finding consumer must apply to every frame."""
@@ -187,7 +199,7 @@ def parse_header(buf: bytes | memoryview) -> Header:
     # the two apart — so an unknown version is believed only when the header
     # checks.
     if (not 1 <= n <= MAX_CHANNELS or ch_off < FIXED_BYTES
-            or ch_stride < CH_STRIDE or hdr_bytes < ch_off + n * ch_stride):
+            or ch_stride < CH_STRIDE_V1 or hdr_bytes < ch_off + n * ch_stride):
         raise FrameError(-5, "inconsistent header sizes")
     if len(buf) < hdr_bytes:
         raise FrameError(-1, "need more bytes")
@@ -200,8 +212,11 @@ def parse_header(buf: bytes | memoryview) -> Header:
         raise FrameError(-5, "payload size does not match n_channels x samples_per_ch x 2")
     chans = []
     for i in range(n):
-        d, fr, wr, wi, drops, clip, count = CHREC.unpack_from(buf, ch_off + i * ch_stride)
-        chans.append(Channel(d, fr, complex(wr, wi), drops, clip, count))
+        base = ch_off + i * ch_stride
+        d, fr, wr, wi, drops, clip, count = CHREC_V1.unpack_from(buf, base)
+        # a 32-byte record (before 2026-11-16) has no gain of its own
+        g = struct.unpack_from("<h", buf, base + 32)[0] if ch_stride >= 34 else gain
+        chans.append(Channel(d, fr, complex(wr, wi), drops, clip, count, g))
     return Header(version, hdr_bytes, ch_off, ch_stride, n, fmt, cal_state, dev,
                   flags, seq, t_utc, fc, fs, spc, seg, passport, age, spread,
                   conf, gain, mode, payload, s0, segs0, crc, chans)
@@ -223,7 +238,7 @@ def pack_header(h: Header) -> bytes:
         CHREC.pack_into(buf, FIXED_BYTES + i * CH_STRIDE, int(c.delay),
                         float(c.frac_delay), float(complex(c.w).real),
                         float(complex(c.w).imag), int(c.drops), int(c.clip),
-                        int(c.sample_count))
+                        int(c.sample_count), int(c.gain_tenths_db), 0, 0)
     crc = zlib.crc32(bytes(buf)) & 0xFFFFFFFF
     struct.pack_into("<I", buf, 88, crc)
     return bytes(buf)

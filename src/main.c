@@ -14,7 +14,8 @@
  * Options (every subcommand that opens a device):
  *   --config FILE        settings file, "key = value" (see help-config)
  *   --set KEY=VALUE      one setting; repeatable; applied after --config
- *   --device kraken|synth, --fc HZ, --gain TENTHS, --mode static|mobile,
+ *   --device kraken|synth, --fc HZ, --gain TENTHS, --gains T0,T1,.. (per channel),
+ *   --mode static|mobile,
  *   --frames N, --seconds S, --out FILE, --no-stdin, --verbose
  *
  * EXIT CODES — ATK reads these:
@@ -50,9 +51,10 @@ static void usage(void)
 	        "  atkdaq probe [options] [--seconds N] [--retune-test] [--t1 MINUTES]\n"
 	        "  atkdaq enum | help-config | version\n\n"
 	        "options: --config FILE  --set KEY=VALUE  --device kraken|synth  --fc HZ  --gain TENTHS\n"
+	        "         --gains T0,T1,...  (per-channel gain, tenths of dB, channel order)\n"
 	        "         --mode static|mobile  --frames N  --seconds S  --out FILE  --no-stdin  --verbose\n\n"
 	        "Frames go to stdout; status lines (\"ATKDAQ event=...\") go to stderr.\n"
-	        "Commands on stdin: tune gain sync cal check noise mode quiet interval status quit.\n",
+	        "Commands on stdin: tune gain sync cal check noise mode quiet interval hold status quit.\n",
 	        ATKDAQ_VERSION_STRING);
 }
 
@@ -117,6 +119,7 @@ static int parse_args(int argc, char **argv, atkdaq_config *cfg, cli *c)
 		if (!strcmp(a, "--device")) key = "device";
 		else if (!strcmp(a, "--fc")) key = "fc_hz";
 		else if (!strcmp(a, "--gain")) key = "gain_tenths_db";
+		else if (!strcmp(a, "--gains")) key = "gains_tenths_db";
 		else if (!strcmp(a, "--mode")) key = "mode";
 		else if (!strcmp(a, "--frames")) key = "frames";
 		else if (!strcmp(a, "--out")) key = "out";

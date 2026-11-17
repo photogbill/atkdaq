@@ -136,8 +136,9 @@ static int configure_one(atkdaq_dev *d, int i, char *err, int errlen)
 		         (unsigned long long)d->cfg.fc_hz);
 		return -1;
 	}
-	if (rtlsdr_set_tuner_gain(dev, d->cfg.gain_tenths) != 0) {
-		snprintf(err, errlen, "channel %d (serial %s): cannot set gain %d", i, ser, d->cfg.gain_tenths);
+	if (rtlsdr_set_tuner_gain(dev, atkdaq_config_gain(&d->cfg, i)) != 0) {
+		snprintf(err, errlen, "channel %d (serial %s): cannot set gain %d", i, ser,
+		         atkdaq_config_gain(&d->cfg, i));
 		return -1;
 	}
 	if (rtlsdr_set_sample_rate(dev, d->cfg.fs_hz) != 0) {
@@ -393,14 +394,18 @@ static int kraken_tune(atkdaq_dev *d, uint64_t fc_hz, uint64_t *n_eff)
 	return rc;
 }
 
-static int kraken_set_gain(atkdaq_dev *d, int tenths, int *applied, uint64_t *n_eff)
+static int kraken_set_gain(atkdaq_dev *d, int ch, int tenths, int *applied, uint64_t *n_eff)
 {
 	int i, rc = 0;
+	if (ch >= d->n_ch)
+		return -1;
 	for (i = 0; i < d->n_ch; i++)
-		if (rtlsdr_set_tuner_gain(d->dev[i], tenths) != 0)
+		if ((ch < 0 || ch == i) && rtlsdr_set_tuner_gain(d->dev[i], tenths) != 0)
 			rc = -1;
+	/* read every tuner back: what the header reports is what the tuners say */
 	if (applied)
-		*applied = rtlsdr_get_tuner_gain(d->dev[0]);
+		for (i = 0; i < d->n_ch; i++)
+			applied[i] = rtlsdr_get_tuner_gain(d->dev[i]);
 	if (n_eff)
 		*n_eff = ATKDAQ_UNKNOWN_INDEX;
 	return rc;
@@ -494,9 +499,9 @@ static int kraken_start(atkdaq_dev *d, atkdaq_on_data a, atkdaq_on_fault b, void
 }
 static void kraken_stop(atkdaq_dev *d) { (void)d; }
 static int kraken_tune(atkdaq_dev *d, uint64_t f, uint64_t *n) { (void)d; (void)f; (void)n; return -1; }
-static int kraken_set_gain(atkdaq_dev *d, int t, int *a, uint64_t *n)
+static int kraken_set_gain(atkdaq_dev *d, int c, int t, int *a, uint64_t *n)
 {
-	(void)d; (void)t; (void)a; (void)n;
+	(void)d; (void)c; (void)t; (void)a; (void)n;
 	return -1;
 }
 static int kraken_noise(atkdaq_dev *d, int on, uint64_t *n) { (void)d; (void)on; (void)n; return -1; }

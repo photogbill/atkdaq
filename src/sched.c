@@ -65,7 +65,33 @@ void sched_on_misaligned(sched *s, int64_t now)
 	s->pending |= SCHED_P_FULL;
 }
 
-void sched_on_quiet(sched *s) { s->quiet = 1; }
+void sched_on_quiet(sched *s)
+{
+	s->quiet = 1;
+	s->quiet_once = 1;            /* while held: let what is due run now */
+}
+
+void sched_hold(sched *s, int64_t until_ns)
+{
+	s->hold_until_ns = until_ns > 0 ? until_ns : 0;
+	if (!s->hold_until_ns)
+		s->due_reported = 0;
+}
+
+int sched_held(const sched *s, int64_t now)
+{
+	return s->hold_until_ns != 0 && now < s->hold_until_ns;
+}
+
+unsigned sched_take_due(sched *s, int64_t now)
+{
+	unsigned n;
+	if (!sched_held(s, now) || s->quiet_once || !s->calibrated_once)
+		return 0;
+	n = s->pending & ~s->due_reported & ~s->explicit_req;
+	s->due_reported |= n;
+	return n;
+}
 
 void sched_request(sched *s, proc_kind k)
 {
@@ -75,6 +101,8 @@ void sched_request(sched *s, proc_kind k)
 		s->pending |= SCHED_P_CAL;
 	else if (k == PROC_CHECK)
 		s->pending |= SCHED_P_CHECK;
+	s->explicit_req |= k == PROC_FULL ? SCHED_P_FULL : k == PROC_CAL ? SCHED_P_CAL :
+	                   k == PROC_CHECK ? SCHED_P_CHECK : 0u;
 	/* an explicit request is not held back by an earlier failure's back-off */
 	s->retry_ns = 0;
 }
@@ -115,6 +143,19 @@ proc_kind sched_next(sched *s, int64_t now)
 			s->pending |= SCHED_P_CHECK;
 		if (cal > 0 && now - s->last_cal_ns >= (int64_t)cal * NS)
 			s->pending |= SCHED_P_CAL;
+	}
+	if (sched_held(s, now) && !s->quiet_once && s->calibrated_once) {
+		/* the consumer's hold: only what it asked for itself runs. Never the
+		 * FIRST sync: a DAQ that has not measured its delays is no use to
+		 * anyone, so a hold sent at start-up waits for it to finish. */
+		unsigned ex = s->pending & s->explicit_req;
+		if (ex & SCHED_P_FULL)
+			return PROC_FULL;
+		if (ex & SCHED_P_CHECK)
+			return PROC_CHECK;
+		if (ex & SCHED_P_CAL)
+			return PROC_CAL;
+		return PROC_NONE;
 	}
 	if (s->pending & SCHED_P_FULL) {
 		/* A misaligned array in static mode waits for a quiet moment the
@@ -170,6 +211,10 @@ void sched_done(sched *s, proc_kind k, int64_t now, int ok, int delays_changed)
 	default:
 		break;
 	}
+	s->explicit_req &= s->pending;
+	s->due_reported &= s->pending;
+	if (!s->pending)
+		s->quiet_once = 0;
 }
 
 const char *sched_proc_name(proc_kind k)

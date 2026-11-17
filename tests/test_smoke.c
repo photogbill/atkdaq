@@ -94,12 +94,16 @@ static void test_crc_and_header(void)
 		ch[i].drops = (uint32_t)i;
 		ch[i].clip = (uint32_t)(10 * i);
 		ch[i].sample_count = 1000000ULL * i;
+		ch[i].gain_tenths_db = (int16_t)(i == 0 ? 197 : 328);   /* passive radar: ref low, surv high */
 	}
 	n = atkdaq_hdr_pack(buf, sizeof(buf), &h, ch, 5);
-	check("5-channel header is 256 bytes", n == 256, NULL);
+	check("5-channel header is 296 bytes (40-byte channel records)", n == 296, NULL);
 	rc = atkdaq_hdr_unpack(buf, n, &h2, ch2, 5);
 	snprintf(d, sizeof(d), "rc=%d", rc);
-	check("header round-trips", rc == 256, d);
+	check("header round-trips", rc == 296, d);
+	check("per-channel gains survive",
+	      ch2[0].gain_tenths_db == 197 && ch2[1].gain_tenths_db == 328 && ch2[4].gain_tenths_db == 328,
+	      NULL);
 	check("fields survive", h2.seq == h.seq && h2.t_utc_ns == h.t_utc_ns && h2.fc_hz == h.fc_hz &&
 	                            h2.stream_sample0 == h.stream_sample0 && h2.flags == h.flags &&
 	                            h2.gain_tenths_db == 280 && h2.payload_bytes == 5u * 120000u * 2u,
@@ -130,6 +134,28 @@ static void test_crc_and_header(void)
 		buf[88] = (uint8_t)crc; buf[89] = (uint8_t)(crc >> 8); buf[90] = (uint8_t)(crc >> 16); buf[91] = (uint8_t)(crc >> 24);
 	}
 	check("a short buffer asks for more", atkdaq_hdr_unpack(buf, 100, &h2, ch2, 5) == -1, NULL);
+	{
+		/* a header written before 2026-11-16: 32-byte channel records. Built
+		 * from the new one by dropping each record's last 8 bytes. */
+		uint8_t old[ATKDAQ_FIXED_BYTES + 5 * ATKDAQ_CH_STRIDE_V1];
+		uint32_t crc;
+		size_t m = sizeof(old);
+		memcpy(old, buf, ATKDAQ_FIXED_BYTES);
+		for (i = 0; i < 5; i++)
+			memcpy(old + ATKDAQ_FIXED_BYTES + i * ATKDAQ_CH_STRIDE_V1,
+			       buf + ATKDAQ_FIXED_BYTES + i * ATKDAQ_CH_STRIDE, ATKDAQ_CH_STRIDE_V1);
+		old[6] = (uint8_t)m; old[7] = (uint8_t)(m >> 8);
+		old[10] = ATKDAQ_CH_STRIDE_V1; old[11] = 0;
+		old[88] = old[89] = old[90] = old[91] = 0;
+		crc = atkdaq_crc32(0, old, m);
+		old[88] = (uint8_t)crc; old[89] = (uint8_t)(crc >> 8); old[90] = (uint8_t)(crc >> 16); old[91] = (uint8_t)(crc >> 24);
+		rc = atkdaq_hdr_unpack(old, m, &h2, ch2, 5);
+		snprintf(d, sizeof(d), "rc=%d", rc);
+		check("a 32-byte-record header (before per-channel gain) still reads", rc == (int)m, d);
+		check("its channels take the fixed part's gain",
+		      ch2[0].gain_tenths_db == 280 && ch2[3].gain_tenths_db == 280 &&
+		          ch2[3].sample_count == ch[3].sample_count, NULL);
+	}
 }
 
 static void test_convert(void)
@@ -420,6 +446,46 @@ static void test_sched(void)
 	/* the operator holding the noise source stops the policy */
 	sched_hold_noise(&s, 1);
 	check("a held noise source suspends the policy", sched_next(&s, 200 * S) == PROC_NONE, NULL);
+	/* the consumer's hold (passive radar's ask 3) */
+	{
+		sched h;
+		unsigned due;
+		sched_init(&h, &cfg);
+		sched_set_interval(&h, 1, 10);            /* periodic cal every 10 s */
+		sched_on_start(&h, 0, 1);
+		(void)sched_next(&h, 0);
+		sched_done(&h, PROC_FULL, 1 * S, 1, 0);
+		sched_hold(&h, 100 * S);
+		check("hold: a periodic cal does not run", sched_next(&h, 20 * S) == PROC_NONE, NULL);
+		due = sched_take_due(&h, 20 * S);
+		check("hold: ...it is announced as due", (due & SCHED_P_CAL) != 0, NULL);
+		(void)sched_next(&h, 21 * S);
+		check("hold: ...once", sched_take_due(&h, 21 * S) == 0, NULL);
+		sched_on_gain(&h, 22 * S);
+		check("hold: the cal after a gain change waits too", sched_next(&h, 22 * S) == PROC_NONE, NULL);
+		sched_request(&h, PROC_CHECK);
+		check("hold: what the consumer asks for runs", sched_next(&h, 23 * S) == PROC_CHECK, NULL);
+		sched_done(&h, PROC_CHECK, 24 * S, 1, 0);
+		sched_on_gain(&h, 30 * S);
+		check("hold: (a cal pending again)", sched_next(&h, 30 * S) == PROC_NONE, NULL);
+		sched_on_quiet(&h);
+		check("hold: quiet lets what is due run now", sched_next(&h, 31 * S) == PROC_CAL, NULL);
+		sched_done(&h, PROC_CAL, 32 * S, 1, 0);
+		sched_on_gain(&h, 40 * S);
+		check("hold: quiet was for that one gap", sched_next(&h, 40 * S) == PROC_NONE, NULL);
+		check("hold: when it ends, the policy runs again", sched_next(&h, 101 * S) == PROC_CAL, NULL);
+		sched_done(&h, PROC_CAL, 102 * S, 1, 0);
+		sched_hold(&h, 200 * S);
+		sched_hold(&h, 0);
+		check("hold off: nothing held", !sched_held(&h, 150 * S), NULL);
+	}
+	{
+		sched h;
+		sched_init(&h, &cfg);
+		sched_hold(&h, 100 * S);                    /* sent before the start */
+		sched_on_start(&h, 0, 1);
+		check("hold: never the first sync", sched_next(&h, 1 * S) == PROC_FULL, NULL);
+	}
 }
 
 static void test_control_and_config(void)
@@ -428,7 +494,21 @@ static void test_control_and_config(void)
 	char err[256];
 	atkdaq_config cfg;
 	check("tune 446e6", control_parse("tune 446e6", &c, err, 256) == 0 && c.kind == CMD_TUNE && c.ival == 446000000, NULL);
-	check("gain 280", control_parse("gain 280", &c, err, 256) == 0 && c.kind == CMD_GAIN && c.ival == 280, NULL);
+	check("gain 280", control_parse("gain 280", &c, err, 256) == 0 && c.kind == CMD_GAIN && c.ival == 280 &&
+	                      c.ch == -1, NULL);
+	check("gain 2 197 (one channel)", control_parse("gain 2 197", &c, err, 256) == 0 && c.kind == CMD_GAIN &&
+	                                      c.ch == 2 && c.ival == 197, NULL);
+	check("hold on", control_parse("hold on", &c, err, 256) == 0 && c.kind == CMD_HOLD && c.what == 0 &&
+	                     c.ival == 600000, NULL);
+	check("hold 30", control_parse("hold 30", &c, err, 256) == 0 && c.what == 0 && c.ival == 30000, NULL);
+	check("hold off", control_parse("hold off", &c, err, 256) == 0 && c.what == 2, NULL);
+	check("hold until <utc>", control_parse("hold until 1794800000.5", &c, err, 256) == 0 && c.what == 1 &&
+	                              c.ival == 1794800000500LL, NULL);
+	check("hold 4000 refused", control_parse("hold 4000", &c, err, 256) == -1, NULL);
+	check("gain on a channel that cannot exist is refused",
+	      control_parse("gain 16 197", &c, err, 256) == -1 && strstr(err, "channel"), err);
+	check("gain 1.5 197 is refused", control_parse("gain 1.5 197", &c, err, 256) == -1, NULL);
+	check("gain 2 9999 is refused", control_parse("gain 2 9999", &c, err, 256) == -1, NULL);
 	check("noise auto", control_parse("  noise auto ", &c, err, 256) == 0 && c.ival == 2, NULL);
 	check("interval cal 30", control_parse("interval cal 30", &c, err, 256) == 0 && c.what == 1 && c.ival == 30, NULL);
 	check("a blank line is nothing", control_parse("   ", &c, err, 256) == 1, NULL);
@@ -442,6 +522,15 @@ static void test_control_and_config(void)
 	check("emitter parses", atkdaq_config_set(&cfg, "synth.emitter", "25000,-20,0,72,144,216,288", err, 256) == 0 &&
 	                            cfg.synth_emitter[0].active && cfg.synth_emitter[0].steer_deg[4] == 288.0, NULL);
 	check("defaults validate", atkdaq_config_validate(&cfg, err, 256) == 0, err);
+	check("per-channel gains parse", atkdaq_config_set(&cfg, "gains_tenths_db", "197,328,328", err, 256) == 0 &&
+	                                     cfg.n_gains == 3 && atkdaq_config_gain(&cfg, 0) == 197 &&
+	                                     atkdaq_config_gain(&cfg, 2) == 328 &&
+	                                     atkdaq_config_gain(&cfg, 4) == cfg.gain_tenths, NULL);
+	check("a negative gain is refused", atkdaq_config_set(&cfg, "gains_tenths_db", "197,-5", err, 256) != 0, NULL);
+	check("still validates", atkdaq_config_validate(&cfg, err, 256) == 0, err);
+	atkdaq_config_set(&cfg, "gains_tenths_db", "1,2,3,4,5,6", err, 256);
+	check("more gains than channels is refused", atkdaq_config_validate(&cfg, err, 256) != 0, err);
+	atkdaq_config_set(&cfg, "gains_tenths_db", "", err, 256);
 	cfg.fs_hz = 2048001;
 	check("a frame that is not a whole number of samples is refused", atkdaq_config_validate(&cfg, err, 256) != 0, err);
 }

@@ -537,6 +537,19 @@ It runs in real time or, with `synth.fast=1`, as fast as the consumer reads.
   paths were checked with a MinGW-w64 cross-build, and the whole test suite
   was run against that `.exe` under wine. **MSVC itself is untested:**
   `build.bat` on the real machine is the final word.
+- **Finding the compiler (2026-11-16).** On Bill's machine `build.bat`
+  failed at step 1 with C1083 "Cannot open include file: 'assert.h'" on
+  every libusb file: a `cl.exe` was on PATH, so the old `where cl` check
+  skipped `vcvars64.bat`, but `INCLUDE`/`LIB` were not set. The same
+  `build.bat` had built `bin\atkdaq.exe` on 2026-10-31, so the tools and
+  the SDK were there. `build.bat` now compiles and links a three-line probe
+  (stdio.h, windows.h) instead of asking `where cl`; if it fails it runs
+  `vcvars64.bat` and probes again, and on a second failure it says whether
+  `cl.exe` or the Windows SDK is missing. Everything goes to
+  `build\build_env.log`. 0.2.0 itself passed the MinGW cross-build with
+  `-Wall -Wextra` (Kraken path included) and the smoke test under wine
+  (94/94); a synthetic-device recording made by the Windows build reads
+  back through atkdf with the split gains.
 
 ### 11.11 Licensing (affects the umbrella plan)
 
@@ -649,3 +662,58 @@ meaning; one adds a value.
    should say it in those words with the measured duration of the last
    transition. (`CUED_DF_PLAN.md` §3)
 
+## 13. Asks from the passive radar plan (atkpr `docs/ATKPR_PLAN.md` §15, 2026-11-16)
+
+1. **Per-channel gain — BUILT 2026-11-16.**
+   - `gain <ch> <tenths_db>` on stdin (`gain <tenths_db>` still sets every
+     channel), `--gains T0,T1,…` / `gains_tenths_db` at start.
+   - The device call became `set_gain(dev, ch, tenths, applied[], n_eff)`
+     (ch = −1 for all). It returns EVERY channel's gain as the tuner reports
+     it: the Kraken reads all five back; the synthetic device models each
+     chain's own step and its tracking error (±0.3 dB, a few degrees).
+   - Wire format: each channel record grew from 32 to 40 bytes, appending
+     `gain_tenths_db` (+ 6 reserved bytes). Still **version 1**, under §11.1's
+     append rule: readers find records by `ch_stride` and accept anything
+     ≥ 32 (`ATKDAQ_CH_STRIDE_V1`), and a 32-byte record's gain is the fixed
+     part's. The fixed part's `gain_tenths_db` is channel 0's; it is every
+     channel's exactly when the new flag **`GAIN_SPLIT`** (bit 9) is clear.
+     `ATKDAQ_CORE_ABI` 1 → 2 (`atkdaq_ch` changed size); program 0.2.0.
+   - A per-channel change is a gain change: new segment, RETUNE settle, the
+     weights go stale and the policy recalibrates. Commands that arrive during
+     a procedure are replayed after it, latest per channel winning (an
+     all-channel command clears earlier per-channel ones).
+   - Fixed on the way: a retune arriving before a pending gain change's first
+     frame reset the segment's new gain to the old one, so the header
+     reported the old gain. `do_tune` now keeps a pending change's gains.
+   - The calibration cache (§12 ask 1) is still unbuilt; when it is, it keys
+     on the whole gain vector.
+   - Proven on the synthetic device (`tests/test_end_to_end.py`): `gain 2 197`
+     on a running array gives a SEGMENT_START frame with gains
+     280,280,197,280,280 and GAIN_SPLIT, the settle window, a recalibration,
+     and new weights that show channel 2 alone ~8 dB quieter (others within
+     0.002 dB); `gain 280` brings them back together. The real-device path
+     in `kraken.c` compiles clean against the fork's headers; it has not run
+     on the Kraken yet.
+2. **Clip counters per channel per frame — ALREADY BUILT** (§11.1: `clip` in
+   each channel record, `CLIPPED` at `clip_flag_thresh`, `probe` reports the
+   worst frame). The passive radar plan asked for them without knowing they
+   existed. `tests/test_end_to_end.py` now shows a channel set hot clipping
+   alone (72–103k of 120k samples at the rail, the others at 0). As the plan
+   says, they count the rail AFTER the RTL2832U's decimator, so they are a
+   coarse overload alarm, not a measure of ADC headroom.
+3. **A calibration scheduling hook** ("no noise-source window before UTC t",
+   "calibrate now") — **BUILT 2026-11-16 (0.3.0)** for atkpr's Phase 2:
+   `hold on|off|<s>|until <utc>` in `sched.c` (`sched_hold`, `sched_held`,
+   `sched_take_due`) and `daq.c`. The policy's own work waits; what falls due
+   is announced once (`event=due`) and runs on `quiet` or when the hold ends;
+   the consumer's own sync/cal/check and the first sync after start are never
+   held; a hold is capped at 3600 s and must be renewed. `status` gains
+   `held_s=` and `due=` (the pending bits). Found while building: the hold
+   must be timed on `stream_now()` from the moment it arrives — a hold sent
+   before streaming started was timed from zero on a monotonic clock and had
+   already expired. Tests: smoke 110/110 (the policy's cases, the parser),
+   an end-to-end run where a periodic cal is announced, kept out of the
+   stream, and runs on `quiet`; MinGW cross-build clean and the smoke test
+   under wine. atkpr's live pipeline renews the hold and answers `due` with
+   `quiet` between CPIs.
+4. **Per-channel tuning** (optional, config D) — not built.

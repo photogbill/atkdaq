@@ -34,18 +34,22 @@ class CHdr(C.Structure):
 class CCh(C.Structure):
     _fields_ = [("delay", C.c_int32), ("frac_delay", C.c_float), ("w_re", C.c_float),
                 ("w_im", C.c_float), ("drops", C.c_uint32), ("clip", C.c_uint32),
-                ("sample_count", C.c_uint64)]
+                ("sample_count", C.c_uint64),
+                # appended 2026-11-16 (record 32 -> 40 bytes, still wire version 1)
+                ("gain_tenths_db", C.c_int16), ("reserved16", C.c_uint16),
+                ("reserved32", C.c_uint32)]
 
 
 def test_the_documented_offsets_hold_in_python():
-    assert F.FIXED.size == 96 and F.CHREC.size == 32
+    assert F.FIXED.size == 96 and F.CHREC.size == 40 and F.CHREC_V1.size == 32
     # the offsets atkdaq_frame.h documents, field by field
-    assert C.sizeof(CHdr) == 96 and C.sizeof(CCh) == 32
+    assert C.sizeof(CHdr) == 96 and C.sizeof(CCh) == 40
     for name, off in [("t_utc_ns", 24), ("fc_hz", 32), ("fs_hz", 40), ("spread_cdeg", 60),
                       ("gain_tenths_db", 64), ("payload_bytes", 68), ("stream_sample0", 72),
                       ("seg_sample0", 80), ("hdr_crc32", 88)]:
         assert getattr(CHdr, name).offset == off, name
     assert CCh.sample_count.offset == 24
+    assert CCh.gain_tenths_db.offset == 32
 
 
 def test_c_packs_python_parses_and_back(core):
@@ -61,21 +65,41 @@ def test_c_packs_python_parses_and_back(core):
     chs = (CCh * 5)()
     for i in range(5):
         chs[i] = CCh(delay=i * 7 - 3, frac_delay=0.125 * i, w_re=1 - 0.1 * i, w_im=0.05 * i,
-                     drops=i, clip=10 * i, sample_count=10 ** 6 * i)
+                     drops=i, clip=10 * i, sample_count=10 ** 6 * i,
+                     gain_tenths_db=197 if i == 0 else 328)
     buf = C.create_string_buffer(512)
     n = lib.atkdaq_hdr_pack(buf, 512, C.byref(h), chs, 5)
-    assert n == 256
+    assert n == 296
     ph = F.parse_header(buf.raw[:n])
     assert (ph.seq, ph.t_utc_ns, ph.fc_hz, ph.stream_sample0, ph.flags, ph.gain_tenths_db) == \
         (77, 1790000000123456789, 446_000_000, 987654321, F.F_NOISE_ON | F.F_SYNTHETIC, 280)
     assert [c.delay for c in ph.channels] == [i * 7 - 3 for i in range(5)]
     assert ph.channels[4].frac_delay == pytest.approx(0.5)
+    assert ph.gains_tenths_db == [197, 328, 328, 328, 328]
     # Python packs, C unpacks
     raw = F.pack_header(ph)
     assert raw == buf.raw[:n], "the Python and C serialisations differ"
     h2 = CHdr()
     ch2 = (CCh * 5)()
-    assert lib.atkdaq_hdr_unpack(raw, len(raw), C.byref(h2), ch2, 5) == 256
+    assert lib.atkdaq_hdr_unpack(raw, len(raw), C.byref(h2), ch2, 5) == 296
+    assert [ch2[i].gain_tenths_db for i in range(5)] == [197, 328, 328, 328, 328]
+
+
+def test_a_recording_made_before_per_channel_gain_still_reads():
+    """The committed fixture predates 2026-11-16: 32-byte channel records. It
+    must read exactly as before, every channel at the fixed part's gain."""
+    if not FIXTURE.is_file():
+        pytest.skip("fixture not present")
+    with FIXTURE.open("rb") as f:
+        frames = list(F.read_frames(f))
+    h = frames[0].header
+    assert h.ch_stride == F.CH_STRIDE_V1
+    assert h.gains_tenths_db == [h.gain_tenths_db] * h.n_channels
+    assert not any(fr.header.has(F.F_GAIN_SPLIT) for fr in frames)
+    # and this reader's own frames carry the new records
+    raw = F.pack_header(h)
+    assert len(raw) == F.FIXED_BYTES + h.n_channels * F.CH_STRIDE
+    assert F.parse_header(raw).gains_tenths_db == h.gains_tenths_db
 
 
 def test_the_committed_fixture_obeys_the_header_rules():
