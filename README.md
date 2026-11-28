@@ -207,7 +207,10 @@ full rate on all five with nothing dropped; the noise source works on GPIO 0
 as assumed below. Retunes kept the integer delays 19 times in 20 (the one
 that moved was the first retune after start). `run` exits cleanly; `probe`
 faults in teardown after `exit code=0` — the `event=teardown` lines on
-stderr say where. T1b (`bench\t1b.bat`) is next. The list below is what
+stderr say where. **Fix attempted 2026-11-28** (not yet confirmed on the Kraken): teardown now
+puts back only the GPIO lines atkdaq drove (the noise source if on; the bias tees only with `bias_tee`),
+does it in `stop` while the streams are still live, and logs one `step=gpio_*` line per call. Rebuild with
+`build.bat`, run `bench\first_light.bat`, and look for `exit=0` after the probe. T1b (`bench\t1b.bat`) is next. The list below is what
 was open before that day.
 
 The synthetic device proves the program's logic. These are the things only

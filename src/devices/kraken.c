@@ -67,6 +67,11 @@ struct atkdaq_dev {
 	int bar_count;
 	char desc[1024];
 	char product[520];
+	/* what this program drove on channel 0's GPIO, so teardown puts back only
+	 * that (2026-11-28, the probe teardown fault) */
+	volatile int noise_on;
+	int bias_driven;
+	int gpio_clean;
 };
 
 static const char *tuner_name(enum rtlsdr_tuner t)
@@ -160,17 +165,43 @@ static int configure_one(atkdaq_dev *d, int i, char *err, int errlen)
 	return 0;
 }
 
+/* Leave the box as found - but touch ONLY the lines this program drove.
+ *
+ * The probe teardown fault (0xC0000005, first light 2026-10-06; markers put it
+ * between step=closing and step=gpio_done) sat in the old version of this,
+ * which forced the noise GPIO and GPIO 1..n low on channel 0's chip at close
+ * every time - after every stream had ended - even when the bias tees were
+ * never driven (kraken_open deliberately leaves them untouched then; GPIO 4 is
+ * the tuner reset on a stock RTL2832U). Now:
+ *   - it runs from kraken_stop, BEFORE the streams are cancelled, the same
+ *     state in which the in-run noise switching has always worked;
+ *   - the noise line only if it is on, the bias tees only if this program
+ *     turned them on (cfg.bias_tee);
+ *   - one marker per call, so if the fault survives the log names the call.
+ * Not reproducible without the Kraken: bench\first_light.bat confirms it. */
+static void gpio_restore(atkdaq_dev *d, const char *when)
+{
+	int i;
+	if (d->gpio_clean || !d->dev[0])
+		return;
+	d->gpio_clean = 1;
+	if (d->noise_on) {
+		log_event("teardown", "step=gpio_noise_off gpio=%d when=%s", d->cfg.noise_gpio, when);
+		rtlsdr_set_bias_tee_gpio(d->dev[0], d->cfg.noise_gpio, 0);
+		d->noise_on = 0;
+	}
+	if (d->bias_driven)
+		for (i = 0; i < d->n_ch; i++) {
+			log_event("teardown", "step=gpio_bias_off gpio=%d when=%s", i + 1, when);
+			rtlsdr_set_bias_tee_gpio(d->dev[0], i + 1, 0);
+		}
+	log_event("teardown", "step=gpio_done when=%s", when);
+}
+
 static void close_all(atkdaq_dev *d)
 {
 	int i;
-	if (d->dev[0]) {
-		/* leave the box as found: noise source and bias tees off */
-		log_event("teardown", "step=gpio_off");
-		rtlsdr_set_bias_tee_gpio(d->dev[0], d->cfg.noise_gpio, 0);
-		for (i = 0; i < d->n_ch; i++)
-			rtlsdr_set_bias_tee_gpio(d->dev[0], i + 1, 0);
-		log_event("teardown", "step=gpio_done");
-	}
+	gpio_restore(d, "close");   /* a no-op when kraken_stop already did it */
 	for (i = 0; i < d->n_ch; i++)
 		if (d->dev[i]) {
 			/* see daq_destroy: the marker BEFORE each close, so a crash
@@ -247,9 +278,11 @@ static int kraken_open(atkdaq_dev **out, const atkdaq_config *cfg, char *err, in
 	 * documented as tuner-reset on a stock RTL2832U, so confirm the Kraken
 	 * board's wiring at bring-up). Only driven when the operator asked for the
 	 * bias tees; left untouched otherwise rather than forcing lines low. */
-	if (cfg->bias_tee)
+	if (cfg->bias_tee) {
 		for (i = 0; i < d->n_ch; i++)
 			rtlsdr_set_bias_tee_gpio(d->dev[0], i + 1, 1);
+		d->bias_driven = 1;
+	}
 	{
 		char m[256], p[256], s[256];
 		m[0] = p[0] = s[0] = 0;
@@ -333,6 +366,13 @@ static int kraken_start(atkdaq_dev *d, atkdaq_on_data on_data, atkdaq_on_fault o
 	d->on_data = on_data;
 	d->on_fault = on_fault;
 	d->user = user;
+	if (d->gpio_clean) {
+		/* a restart after a stop: the stop put the bias tees back; drive them again */
+		d->gpio_clean = 0;
+		if (d->bias_driven)
+			for (i = 0; i < d->n_ch; i++)
+				rtlsdr_set_bias_tee_gpio(d->dev[0], i + 1, 1);
+	}
 	d->running = 1;
 	d->bar_count = 0;
 	for (i = 0; i < d->n_ch; i++) {
@@ -354,6 +394,8 @@ static int kraken_start(atkdaq_dev *d, atkdaq_on_data on_data, atkdaq_on_fault o
 static void kraken_stop(atkdaq_dev *d)
 {
 	int i, tries;
+	/* GPIO back first, while the streams are still live (see gpio_restore) */
+	gpio_restore(d, "stop");
 	d->running = 0;
 	plat_mutex_lock(&d->bar_lock);
 	plat_cond_broadcast(&d->bar_cond);
@@ -415,7 +457,10 @@ static int kraken_noise(atkdaq_dev *d, int on, uint64_t *n_eff)
 {
 	if (n_eff)
 		*n_eff = ATKDAQ_UNKNOWN_INDEX;
-	return rtlsdr_set_bias_tee_gpio(d->dev[0], d->cfg.noise_gpio, on ? 1 : 0) == 0 ? 0 : -1;
+	if (rtlsdr_set_bias_tee_gpio(d->dev[0], d->cfg.noise_gpio, on ? 1 : 0) != 0)
+		return -1;
+	d->noise_on = on ? 1 : 0;
+	return 0;
 }
 
 static int kraken_pll_locked(atkdaq_dev *d)
